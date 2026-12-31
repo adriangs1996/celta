@@ -499,7 +499,7 @@ pendiente. Los códigos están en [status.h](include/std/status.h). La [guía de
 
 ## Formato del código
 
-[`celta format`](README.md#formatear-celta) usa la biblioteca de formato de Clang
+[`celta format`](docs/tooling.md#formatting) usa la biblioteca de formato de Clang
 y el estilo de C++ de Telar incorporado en el ejecutable. El estilo es único
 por versión de Celta. Usa dos espacios de sangría, punteros como `Self*` y llaves
 en las ramas. Escribe `generic<W: std::Reader & std::Writer>` en su propia

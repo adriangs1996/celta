@@ -4,7 +4,7 @@ CMake construye el [frontend de Celta](clang/) desde este árbol y lo enlaza
 con LLVM del SDK. El [CMake del compilador](CMakeLists.txt) comprueba la revisión
 del SDK y selecciona sus herramientas de TableGen. Las tablas generadas se
 escriben en el directorio de compilación. Para construir y ejecutar el panel,
-sigue [la guía de la raíz](../README.md#probar-el-frontend-de-celta).
+sigue [la guía del compilador](../docs/tooling.md#compiler-commands).
 
 ## Seguir una llamada
 

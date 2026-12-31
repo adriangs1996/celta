@@ -1,6 +1,6 @@
 # Biblioteca estándar de Celta
 
-Con [`celta cc` y CMake](../README.md#consumir-celta-con-cmake) selecciona el dialecto
+Con [`celta cc` y CMake](tooling.md#cmake-projects) selecciona el dialecto
 enlazando `CELTA::std`. Cada cabecera se puede incluir por separado y solo declara.
 Los cuerpos están en [`src/std/`](../src/std/) y viajan dentro de `libcelta_std.a`.
 `celta cc` genera al enlazar las versiones que usa el programa. [ThinLTO](interfaz-y-codigo.md#11-coste) permite integrar llamadas entre módulos.
