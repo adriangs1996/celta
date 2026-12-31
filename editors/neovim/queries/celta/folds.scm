@@ -1,0 +1,1 @@
+../../../tree-sitter-celta/queries/folds.scm

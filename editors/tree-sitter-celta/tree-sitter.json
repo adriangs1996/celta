@@ -1,0 +1,22 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json",
+  "grammars": [
+    {
+      "name": "celta",
+      "camelcase": "Celta",
+      "title": "Celta",
+      "scope": "source.celta",
+      "file-types": [
+        "c",
+        "h"
+      ],
+      "highlights": "queries/highlights.scm",
+      "locals": "queries/locals.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.2",
+    "license": "MIT",
+    "description": "Celta (C23 extension) grammar for tree-sitter"
+  }
+}

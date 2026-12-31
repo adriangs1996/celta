@@ -1,0 +1,7 @@
+# Modified by the Celta project.
+add_subdirectory(AST)
+add_subdirectory(Basic)
+add_subdirectory(Options)
+add_subdirectory(Parse)
+add_subdirectory(Sema)
+add_subdirectory(Serialization)

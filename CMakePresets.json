@@ -1,0 +1,26 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {"major": 3, "minor": 21, "patch": 0},
+  "configurePresets": [
+    {
+      "name": "std",
+      "displayName": "std, sus pruebas y los ejemplos, con el celta instalado",
+      "binaryDir": "${sourceDir}/build/std",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": {"type": "STRING", "value": "celta;cc"},
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CELTA_BUILD_FRONTEND": "OFF",
+        "BUILD_TESTING": "ON"
+      }
+    }
+  ],
+  "buildPresets": [{"name": "std", "configurePreset": "std", "jobs": 4}],
+  "testPresets": [
+    {
+      "name": "std",
+      "configurePreset": "std",
+      "output": {"outputOnFailure": true},
+      "execution": {"noTestsAction": "error"}
+    }
+  ]
+}

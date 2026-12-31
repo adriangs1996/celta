@@ -1,0 +1,17 @@
+# Compilación y paquetes
+/build/
+/docs/build/
+/dist/
+
+# Salidas generadas y temporales
+/output/
+/tmp/
+__pycache__/
+
+# Editor y sistema
+/.cache/
+/compile_commands.json
+.DS_Store
+.env
+.env.*
+!.env.example

@@ -1,0 +1,16 @@
+# Compila con Celta el C de este proyecto. Se incluye antes de project().
+# Lo escribe `celta init`. CELTA_PREFIX elige otra instalación.
+if(NOT CELTA_PREFIX)
+    set(CELTA_PREFIX "$ENV{CELTA_PREFIX}")
+endif()
+if(NOT CELTA_PREFIX)
+    find_program(celta_program celta PATHS "$ENV{HOME}/.local/bin" NO_CACHE)
+    if(celta_program)
+        file(REAL_PATH "${celta_program}" celta_program)
+        cmake_path(SET CELTA_PREFIX NORMALIZE "${celta_program}/../..")
+    endif()
+endif()
+if(NOT EXISTS "${CELTA_PREFIX}/share/celta/cmake/Celta.cmake")
+    message(FATAL_ERROR "Falta Celta. Instálalo con ./install.sh desde sus fuentes o indica CELTA_PREFIX")
+endif()
+include("${CELTA_PREFIX}/share/celta/cmake/Celta.cmake")

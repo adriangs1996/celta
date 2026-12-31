@@ -1,0 +1,10 @@
+add_library(celta-parser MODULE tree-sitter-celta/src/parser.c)
+set_target_properties(celta-parser PROPERTIES PREFIX "" OUTPUT_NAME celta)
+add_dependencies(celta celta-parser)
+
+set(runtime "${CMAKE_INSTALL_DATADIR}/celta/neovim")
+install(TARGETS celta-parser LIBRARY DESTINATION "${runtime}/parser")
+install(DIRECTORY neovim/lua neovim/ftplugin DESTINATION "${runtime}")
+install(FILES neovim/README.md DESTINATION "${runtime}")
+install(DIRECTORY tree-sitter-celta/queries/ DESTINATION "${runtime}/queries/celta")
+install(FILES tree-sitter-celta/LICENSE DESTINATION "${runtime}")

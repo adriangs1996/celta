@@ -1,0 +1,70 @@
+if(CMAKE_CROSSCOMPILING OR NOT (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    message(FATAL_ERROR "celta requiere compilación nativa en macOS o Linux")
+endif()
+
+file(READ "${celta_llvm_root}/include/llvm/Support/VCSRevision.h" revision)
+set(CLANG_VC_REPOSITORY "Celta")
+set(CLANG_VC_REVISION "392dfff97d29b59d77e5cac6d4b6ef2585fe7117")
+if(NOT revision MATCHES "${CLANG_VC_REVISION}")
+    message(FATAL_ERROR "El fork de Clang necesita la misma revisión de LLVM. SDK incompatible: ${celta_llvm_root}")
+endif()
+
+option(CELTA_HOST_SANITIZERS "Instrumentar el frontend con ASan y UBSan" OFF)
+set(CELTA_PGO_MODE "OFF" CACHE STRING "Modo PGO del compilador (OFF, GENERATE, USE)")
+set(CELTA_PGO_PROFILE "" CACHE PATH "Directorio o archivo .profdata para PGO")
+if(CELTA_HOST_SANITIZERS)
+    add_compile_options(-fsanitize=address,undefined
+        -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+if(CELTA_PGO_MODE STREQUAL "GENERATE")
+    if(NOT CELTA_PGO_PROFILE)
+        set(CELTA_PGO_PROFILE "${PROJECT_BINARY_DIR}/tools/celta/pgo-raw")
+    endif()
+    add_compile_options("-fprofile-generate=${CELTA_PGO_PROFILE}")
+    add_link_options("-fprofile-generate=${CELTA_PGO_PROFILE}")
+elseif(CELTA_PGO_MODE STREQUAL "USE")
+    if(NOT CELTA_PGO_PROFILE)
+        message(FATAL_ERROR "CELTA_PGO_MODE=USE requiere CELTA_PGO_PROFILE")
+    endif()
+    add_compile_options("-fprofile-use=${CELTA_PGO_PROFILE}"
+        -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+elseif(NOT CELTA_PGO_MODE STREQUAL "OFF")
+    message(FATAL_ERROR "CELTA_PGO_MODE inválido: ${CELTA_PGO_MODE}")
+endif()
+
+if(NOT LLVM_ENABLE_ASSERTIONS)
+    add_compile_definitions(NDEBUG)
+endif()
+if(APPLE)
+    # Las cabeceras de libc++ deben coincidir con la biblioteca del sistema.
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-stdlib++-isystem${CMAKE_OSX_SYSROOT}/usr/include/c++/v1>")
+endif()
+set(CLANG_BUILT_STANDALONE ON)
+set(LLVM_INCLUDE_TESTS OFF)
+set(LLVM_NATIVE_TOOL_DIR "${celta_llvm_root}/bin")
+add_subdirectory(clang EXCLUDE_FROM_ALL)
+install(FILES clang/LICENSE.TXT DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/CELTA"
+        RENAME Clang-LICENSE.TXT)
+install(FILES LICENSE.TXT DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/CELTA"
+        RENAME LLVM-LICENSE.TXT)
+
+set(clang_headers "${CMAKE_CURRENT_BINARY_DIR}/clang/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/clang/include" ${LLVM_INCLUDE_DIRS})
+add_library(celta-frontend OBJECT
+    frontend/bundle.cpp frontend/internal.cpp frontend/dialect.cpp
+    frontend/instances.cpp frontend/cache.cpp frontend/symbols.cpp frontend/index.cpp)
+target_include_directories(celta-frontend PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/frontend")
+add_dependencies(celta-frontend clang-tablegen-targets)
+target_include_directories(celta-frontend SYSTEM PUBLIC ${clang_headers})
+target_compile_features(celta-frontend PUBLIC cxx_std_23)
+if(NOT LLVM_ENABLE_RTTI)
+    target_compile_options(celta-frontend PUBLIC -fno-rtti)
+endif()
+if(NOT LLVM_ENABLE_EH)
+    target_compile_options(celta-frontend PUBLIC -fno-exceptions)
+endif()
+llvm_map_components_to_libnames(native native)
+target_link_libraries(celta-frontend PUBLIC clangTooling clangCodeGen clangFormat ${native})
+
+add_subdirectory(../tools/celta "${PROJECT_BINARY_DIR}/tools/celta")

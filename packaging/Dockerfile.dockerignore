@@ -1,0 +1,11 @@
+build/
+docs/build/
+dist/
+output/
+tmp/
+.git/
+.cache/
+**/.env
+**/.env.*
+**/__pycache__/
+**/node_modules/

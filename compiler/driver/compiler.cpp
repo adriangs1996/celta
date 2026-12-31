@@ -1,0 +1,320 @@
+#include "consumers.h"
+#include "link.h"
+#include "clang/Basic/Version.h"
+#include "clang/CodeGen/CodeGenAction.h"
+#include "clang/Driver/Compilation.h"
+#include "clang/Driver/Driver.h"
+#include "clang/Options/Options.h"
+#include "clang/Frontend/CompilerInstance.h"
+#include "clang/Frontend/FrontendActions.h"
+#include "clang/Tooling/Tooling.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/CrashRecoveryContext.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/Program.h"
+#include "llvm/Support/Signals.h"
+#include "llvm/Support/TargetSelect.h"
+#include "llvm/Support/VCSRevision.h"
+#include "llvm/TargetParser/Host.h"
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <optional>
+#include <string>
+
+using namespace clang;
+
+int languageServer(StringRef, StringRef);
+
+static void initNativeTarget() {
+  static bool initialized = false;
+  if (initialized)
+    return;
+  llvm::InitializeNativeTarget();
+  llvm::InitializeNativeTargetAsmPrinter();
+  llvm::InitializeNativeTargetAsmParser();
+  initialized = true;
+}
+
+static std::unique_ptr<FrontendAction> frontendAction(frontend::ActionKind kind) {
+  switch (kind) {
+  case frontend::ParseSyntaxOnly: return std::make_unique<SyntaxOnlyAction>();
+  case frontend::PrintPreprocessedInput: return std::make_unique<PrintPreprocessedAction>();
+  case frontend::RunPreprocessorOnly: return std::make_unique<PreprocessOnlyAction>();
+  case frontend::GeneratePCH: return std::make_unique<GeneratePCHAction>();
+  case frontend::VerifyPCH: return std::make_unique<VerifyPCHAction>();
+  case frontend::GenerateModule: return std::make_unique<GenerateModuleFromModuleMapAction>();
+  case frontend::ASTDump: return std::make_unique<ASTDumpAction>();
+  case frontend::ASTPrint: return std::make_unique<ASTPrintAction>();
+  case frontend::DumpTokens: return std::make_unique<DumpTokensAction>();
+  case frontend::DumpRawTokens: return std::make_unique<DumpRawTokensAction>();
+  case frontend::EmitAssembly: return std::make_unique<EmitAssemblyAction>();
+  case frontend::EmitBC: return std::make_unique<EmitBCAction>();
+  case frontend::EmitLLVM: return std::make_unique<EmitLLVMAction>();
+  case frontend::EmitLLVMOnly: return std::make_unique<EmitLLVMOnlyAction>();
+  case frontend::EmitCodeGenOnly: return std::make_unique<EmitCodeGenOnlyAction>();
+  case frontend::EmitObj: return std::make_unique<EmitObjAction>();
+  default:
+    llvm::errs() << "celta: unsupported frontend action\n";
+    return nullptr;
+  }
+}
+
+static std::string sdkRoot(StringRef include) {
+  llvm::SmallString<256> root;
+  if (auto *env = std::getenv("CELTA_LLVM_ROOT")) {
+    if (llvm::sys::fs::real_path(env, root))
+      return {};
+  } else if (llvm::sys::fs::real_path(include + "/../share/celta/llvm", root)) {
+    auto clang = llvm::sys::findProgramByName("clang");
+    if (!clang || llvm::sys::fs::real_path(*clang, root))
+      return {};
+    llvm::sys::path::remove_filename(root);
+    llvm::sys::path::remove_filename(root);
+  }
+  auto rev =
+      llvm::MemoryBuffer::getFile(root + "/include/llvm/Support/VCSRevision.h");
+  if (!rev || !(*rev)->getBuffer().contains(LLVM_REVISION) ||
+      !llvm::sys::fs::is_regular_file(root + "/lib/clang/" CLANG_VERSION_MAJOR_STRING
+                                            "/include/stddef.h"))
+    return {};
+  return root.str().str();
+}
+
+// Each link runs after the objects it reads exist.
+static void prepareLinks(driver::Compilation &jobs) {
+  if (jobs.getArgs().hasArg(options::OPT__HASH_HASH_HASH))
+    return;
+  std::vector<driver::Command *> all;
+  for (auto &job : jobs.getJobs())
+    all.push_back(&job);
+  auto prepare = [&jobs](driver::Command &job) {
+    if (isa<driver::LinkJobAction>(job.getSource()) && !celta::addInstances(jobs, job))
+      job.replaceExecutable("/usr/bin/false");
+  };
+  if (all.empty())
+    return;
+  prepare(*all.front());
+  jobs.setPostCallback([all, prepare, next = size_t{1}](const driver::Command &, int status) mutable {
+    if (!status && next < all.size())
+      prepare(*all[next++]);
+  });
+}
+
+static int runInvocation(const std::string &sdk,
+                         const std::string &include, const std::string &triple,
+                         llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> vfs,
+                         bool hasSpanHeader, ArrayRef<std::string> rawArgs,
+                         const celta::Batch *batch = nullptr) {
+  if (rawArgs.empty())
+    return 2;
+  StringRef command = rawArgs.front();
+  std::optional<frontend::ActionKind> action;
+  std::vector<std::string> args{include + "/../bin/celta"};
+  if (command == "check") {
+    action = frontend::ParseSyntaxOnly;
+    args.emplace_back("-fsyntax-only");
+  } else if (command == "compile") {
+    action = frontend::EmitObj;
+    args.emplace_back("-c");
+  } else if (command == "emit-llvm") {
+    action = frontend::EmitLLVM;
+    args.insert(args.end(), {"-S", "-emit-llvm"});
+  }
+  if ((!action && command != "cc") || rawArgs.size() < 2) {
+    llvm::errs()
+        << "Uso: celta {check|compile|emit-llvm} archivo.c [opciones]\n"
+           "     celta cc [-fcelta [-fcelta-index]] [opciones]\n"
+           "     celta batch < comandos.txt\n"
+           "     celta lsp [directorio-de-compilación]\n"
+           "     celta format [--check] archivo... | -\n"
+           "     celta --version\n";
+    return command == "--help" ? 0 : 2;
+  }
+  // The linker of the system reads neither bitcode nor the coverage of the instances. An option of
+  // the person comes later and wins.
+  auto stops = [](StringRef arg) {
+    return llvm::is_contained({"-c", "-S", "-E", "-M", "-MM", "-fsyntax-only"}, arg);
+  };
+  if (!action && llvm::Triple(triple).isOSBinFormatELF() && llvm::none_of(rawArgs, stops))
+    args.emplace_back("-fuse-ld=lld");
+  args.insert(args.end(), rawArgs.begin() + (action ? 2 : 1), rawArgs.end());
+  if (action) {
+    args.insert(args.end(), std::begin(celta::dialectFlags), std::end(celta::dialectFlags));
+    args.insert(args.end(), {"-I", include, "-x", "c", rawArgs[1]});
+  }
+  DiagnosticOptions opts;
+  auto diagnostics = CompilerInstance::createDiagnostics(*vfs, opts);
+  driver::Driver driver(args.front(), triple, *diagnostics);
+  driver.Dir = sdk + "/bin";
+  driver.ResourceDir = sdk + "/lib/clang/" CLANG_VERSION_MAJOR_STRING;
+  SmallVector<const char *> commandLine;
+  commandLine.reserve(args.size() + 4);
+  for (auto &arg : args)
+    commandLine.push_back(arg.c_str());
+  llvm::BumpPtrAllocator storage;
+  if (auto error = driver::expandResponseFiles(commandLine, false, storage)) {
+    llvm::logAllUnhandledErrors(std::move(error), llvm::errs(), "celta: ");
+    return 1;
+  }
+  celta::Session base;
+  auto compile = [&](ArrayRef<const char *> args) -> int {
+    std::shared_ptr<CompilerInvocation> invocation(
+        tooling::newInvocation(diagnostics.get(), args, commandLine.front()));
+    if (!invocation || diagnostics->hasErrorOccurred())
+      return 1;
+    auto &fopts = invocation->getFrontendOpts();
+    if (action && (fopts.ProgramAction != *action || fopts.Inputs.size() != 1)) {
+      llvm::errs() << "celta: incompatible action or multiple inputs\n";
+      return 1;
+    }
+    auto cc1 = frontendAction(fopts.ProgramAction);
+    if (!cc1)
+      return 1;
+    if (fopts.ProgramAction != frontend::ParseSyntaxOnly &&
+        fopts.ProgramAction != frontend::PrintPreprocessedInput)
+      initNativeTarget();
+    CompilerInstance compiler(invocation);
+    compiler.createVirtualFileSystem(vfs);
+    compiler.createDiagnostics();
+    if (!compiler.getLangOpts().Celta)
+      return !compiler.ExecuteAction(*cc1);
+    auto session = base;
+    if (!session.requests.empty())
+      return !celta::generateInstances(compiler, session);
+    bool ir = !fopts.Inputs.empty() &&
+              fopts.Inputs.front().getKind().getLanguage() == Language::LLVM_IR;
+    cc1 = celta::withDialect(std::move(cc1), ir ? nullptr : &session);
+    return !compiler.ExecuteAction(*cc1);
+  };
+  bool dialect =
+      !action && llvm::is_contained(commandLine, StringRef("-fcelta"));
+  if ((action || dialect) && !hasSpanHeader) {
+    llvm::errs() << "celta: missing std/span.h under " << include << '\n';
+    return 1;
+  }
+  if (dialect) {
+    if (llvm::is_contained(commandLine, StringRef("-fcelta-index"))) {
+      base.indexed.assign(rawArgs.begin(), rawArgs.end());
+      llvm::CrashRecoveryContext::Enable();
+    }
+    // The build number only makes a build system compile again with another celta.
+    llvm::erase_if(commandLine, [](StringRef arg) {
+      return arg == "-fcelta" || arg == "-fcelta-index" || arg.starts_with("-fcelta-build=");
+    });
+    commandLine.append({"-I", include.c_str()});
+    commandLine.append(std::begin(celta::dialectFlags), std::end(celta::dialectFlags));
+  }
+  auto cc1Main = [&](SmallVectorImpl<const char *> &job) {
+    return compile(ArrayRef<const char *>(job).drop_front());
+  };
+  driver.CC1Main = cc1Main;
+  std::unique_ptr<driver::Compilation> jobs(
+      driver.BuildCompilation(commandLine));
+  if (!jobs || diagnostics->hasErrorOccurred())
+    return 1;
+  base.options = celta::moduleOptions(jobs->getArgs());
+  if (batch) {
+    base.unit = batch->unit;
+    base.results = batch->results;
+    base.requests = batch->requests;
+  }
+  if (!action) {
+    prepareLinks(*jobs);
+    SmallVector<std::pair<int, const driver::Command *>> failures;
+    int status = driver.ExecuteCompilation(*jobs, failures);
+    return status || !failures.empty() || diagnostics->hasErrorOccurred();
+  }
+  auto *cc1 = tooling::getCC1Arguments(diagnostics.get(), jobs.get());
+  if (!cc1 || diagnostics->hasErrorOccurred())
+    return 1;
+  return compile(*cc1);
+}
+
+int main(int argc, char **argv) {
+  StringRef command = argc > 1 ? argv[1] : "";
+  if ((command != "check" && command != "compile" && command != "emit-llvm" &&
+       command != "cc" && command != "lsp" && command != "batch" &&
+       command != "generate") ||
+      (command == "lsp"     ? argc > 3
+       : command == "batch" ? argc != 2
+                            : argc < 3)) {
+    llvm::errs()
+        << "Uso: celta {check|compile|emit-llvm} archivo.c [opciones]\n"
+           "     celta cc [-fcelta [-fcelta-index]] [opciones]\n"
+           "     celta batch < comandos.txt\n"
+           "     celta lsp [directorio-de-compilación]\n"
+           "     celta format [--check] archivo... | -\n"
+           "     celta --version\n";
+    return command == "--help" ? 0 : 2;
+  }
+  llvm::sys::PrintStackTraceOnErrorSignal(argv[0]);
+  llvm::SmallString<256> includeBuf(
+      llvm::sys::fs::getMainExecutable(argv[0], (void *)&main));
+  llvm::sys::path::remove_filename(includeBuf);
+  llvm::sys::path::append(includeBuf, "..", "include");
+  std::string include = includeBuf.str().str();
+#ifdef __APPLE__
+  // Without it Clang does not find the headers of the system.
+  if (!std::getenv("SDKROOT") && !llvm::is_contained(ArrayRef(argv, argc), StringRef("-isysroot")))
+    if (auto *output = popen("xcrun --show-sdk-path </dev/null 2>/dev/null", "r")) {
+      char path[PATH_MAX];
+      if (std::fgets(path, sizeof path, output))
+        setenv("SDKROOT", StringRef(path).rtrim().str().c_str(), 1);
+      pclose(output);
+    }
+#endif
+  if (command == "lsp")
+    return languageServer(include, argc == 3 ? argv[2] : "");
+  std::string sdk = sdkRoot(include);
+  if (sdk.empty()) {
+    llvm::errs()
+        << "celta: set CELTA_LLVM_ROOT to LLVM Clang " CLANG_VERSION_STRING
+           " (" LLVM_REVISION ")\n";
+    return 1;
+  }
+  auto vfs = llvm::vfs::getRealFileSystem();
+  std::string triple = llvm::sys::getDefaultTargetTriple();
+  bool hasSpanHeader = llvm::sys::fs::is_regular_file(include + "/std/span.h");
+  if (command == "generate") {
+    celta::Batch batch;
+    if (!celta::Batch::read(argv[2], batch))
+      return 1;
+    std::vector<std::string> args{"cc", "-fcelta"};
+    llvm::append_range(args, batch.options);
+    args.insert(args.end(), {"-w", "-fno-strict-aliasing", "-Qunused-arguments", "-c", "-x",
+                             "cpp-output", batch.text, "-o", "-"});
+    return runInvocation(sdk, include, triple, vfs, hasSpanHeader, args, &batch);
+  }
+  if (command == "batch") {
+    std::string line;
+    int status = 0;
+    while (std::getline(std::cin, line)) {
+      StringRef trimmed = StringRef(line).trim();
+      if (trimmed.empty() || trimmed.starts_with("#"))
+        continue;
+      llvm::BumpPtrAllocator alloc;
+      llvm::StringSaver saver(alloc);
+      SmallVector<const char *> parsed;
+      llvm::cl::TokenizeGNUCommandLine(trimmed, saver, parsed);
+      if (parsed.empty())
+        continue;
+      std::vector<std::string> jobArgs;
+      jobArgs.reserve(parsed.size());
+      for (const char *arg : parsed)
+        jobArgs.emplace_back(arg);
+      if (int rc = runInvocation(sdk, include, triple, vfs, hasSpanHeader,
+                                 jobArgs))
+        status = rc;
+    }
+    return status;
+  }
+  std::vector<std::string> rawArgs;
+  rawArgs.reserve(static_cast<size_t>(argc - 1));
+  for (int i = 1; i < argc; ++i)
+    rawArgs.emplace_back(argv[i]);
+  return runInvocation(sdk, include, triple, vfs, hasSpanHeader, rawArgs);
+}

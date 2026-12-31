@@ -1,0 +1,10 @@
+include("${PROJECT_SOURCE_DIR}/cmake/CELTANative.cmake")
+
+foreach(example IN ITEMS bytes vector io draft panel)
+    add_executable(celta_example_${example} ${example}.c)
+    target_link_libraries(celta_example_${example} PRIVATE CELTA::std)
+    celta_native(celta_example_${example})
+    if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
+        add_test(NAME celta.example.${example} COMMAND celta_example_${example})
+    endif()
+endforeach()

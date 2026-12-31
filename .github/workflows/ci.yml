@@ -1,0 +1,30 @@
+name: Celta
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compilar, probar e instalar Celta
+        run: |
+          export CELTA_LLVM_ROOT="$RUNNER_TEMP/llvm"
+          archive="$RUNNER_TEMP/llvm.tar.xz"
+          curl -fsSL --retry 3 -o "$archive" https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/LLVM-23.1.5-macOS-ARM64.tar.xz
+          echo "aba592b4a15e8f90c634c5367b51ec8418b8bcd2829865db331a17dc9418dcff  $archive" | shasum -a 256 -c
+          mkdir "$CELTA_LLVM_ROOT"
+          tar -xf "$archive" -C "$CELTA_LLVM_ROOT" --strip-components=1
+          export CC="$CELTA_LLVM_ROOT/bin/clang" CXX="$CELTA_LLVM_ROOT/bin/clang++"
+          SDKROOT=$(xcrun --show-sdk-path)
+          export SDKROOT
+          ./install.sh "$RUNNER_TEMP/celta"
+          "$RUNNER_TEMP/celta/bin/celta" --version
