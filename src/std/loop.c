@@ -251,7 +251,7 @@ namespace std {
     }
 
     give_way(s);
-    unreachable();
+    __builtin_unreachable();
   }
 
   static void state_init(LoopState* s, MemoryChunk chunk) {

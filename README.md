@@ -69,15 +69,43 @@ target_link_libraries(core PRIVATE CELTA::std)
 
 ### En Linux y en integración continua
 
-La [imagen](packaging/Dockerfile) trae Celta, CMake y Ninja para compilar programas.
+Las [imágenes](packaging/Dockerfile) traen Celta en `/usr/local`, CMake y Ninja.
+Puedes construirlas localmente en Linux o con Docker Desktop.
 
 ```sh
 docker build -f packaging/Dockerfile -t celta:0.1.2 .
+docker build -f packaging/Dockerfile --build-arg LIBC=alpine -t celta:0.1.2-alpine .
 docker run --rm -v "$PWD:/src" -w /src celta:0.1.2 sh -c 'cmake -B build -G Ninja && cmake --build build'
 ```
 
-Todavía no hay imágenes ni archivos publicados. `sh packaging/archive.sh` prepara en `dist/` el
-de esta máquina, que se descomprime en cualquier prefijo.
+El [workflow de Celta](.github/workflows/ci.yml) comprueba cada pull request y
+cambio en `main`. Ejecuta la suite completa en macOS ARM64 y Ubuntu 24.04
+x86-64 y ARM64. En Alpine 3.22, para las dos arquitecturas, construye y guarda
+en caché un [LLVM nativo para musl](packaging/llvm-alpine.sh). Allí prueba
+`std`, la instalación, los módulos y el enlace estático. El SDK de Alpine
+no incluye los runtimes de ASan y TSan. En todos los entornos descomprime
+el paquete en otro prefijo y compila y ejecuta un proyecto nuevo.
+
+### Publicar una versión
+
+Para ensayar, ejecuta **Actions → Celta → Run workflow**. Los cinco archivos
+`.tar.xz` quedan como artefactos de la ejecución. En local,
+`sh packaging/check.sh <prefijo>` genera y prueba el paquete de esta máquina en `dist/`.
+
+El envío de una etiqueta `vX.Y.Z` que coincide con la versión de
+[CMakeLists.txt](CMakeLists.txt) activa la publicación tras las pruebas.
+Por ejemplo, para `v0.1.2` el workflow crea en GitHub una release con
+`SHA256SUMS`, `celta-0.1.2-macos-arm64.tar.xz` y los paquetes
+`celta-0.1.2-{linux,alpine}-{x86_64,aarch64}.tar.xz`. Publica en GHCR
+`ghcr.io/adriangs1996/celta:0.1.2` (glibc) y
+`ghcr.io/adriangs1996/celta:0.1.2-alpine` (musl), ambas para amd64 y arm64.
+
+**Primera publicación.** GitHub crea el paquete de GHCR con
+[visibilidad privada](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#pushing-container-images).
+En **Packages → celta → Package settings** cambia la visibilidad a pública
+para que Telar pueda descargar las imágenes sin credenciales. Si la comprobación
+de acceso anónimo falla, vuelve a ejecutar el trabajo `publish`. El workflow
+usa el `GITHUB_TOKEN` del repositorio.
 
 ## Compilar y probar
 

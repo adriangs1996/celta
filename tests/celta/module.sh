@@ -14,7 +14,11 @@ case $(uname) in
         mode=-bundle
         exports=-Wl,-exported_symbol,_render
         "$cc" -fsyntax-only "$dir/consumer/probe.m" ;;
-    Linux) mode=-shared; exports=-Wl,--exclude-libs,ALL ;;
+    Linux)
+        mode=-shared
+        # musl también exporta _init y _fini si solo se ocultan las bibliotecas.
+        echo '{ global: render; local: *; };' >panel.map
+        exports=-Wl,--version-script=panel.map ;;
 esac
 "$cc" -std=c23 "$dir/consumer/host.c" -ldl -o host
 if [ -n "${TELAR:-}" ]; then

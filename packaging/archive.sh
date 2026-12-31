@@ -3,9 +3,10 @@
 # Uso: sh packaging/archive.sh [prefijo]
 set -eu
 prefix=${1:-"$HOME/.local"}
-source=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+source=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 version=$("$prefix/bin/celta" --version | cut -d' ' -f2)
 system=$(uname -s | sed 's/Darwin/macos/; s/Linux/linux/')
+if [ -f /etc/alpine-release ]; then system=alpine; fi
 name="celta-$version-$system-$(uname -m)"
 mkdir -p "$source/dist"
 # Un prefijo compartido tiene más cosas.
