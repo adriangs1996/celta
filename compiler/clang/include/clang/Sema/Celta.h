@@ -37,13 +37,15 @@ struct IncompleteImpl {
 };
 struct Operation {
   FunctionDecl *pattern = nullptr;
-  // A visible prototype makes the operation public. Calls go through it.
+  // A promised interface can defer its concrete prototype until first use.
   FunctionDecl *external = nullptr;
   const Interface *owner = nullptr;
   SourceLocation declared{};
   bool defined = false;
   // The symbol that identifies the operation in the shape of its type.
   std::string shape{};
+  bool isPublic() const { return external || (owner && !defined); }
+  FunctionDecl *prototype(Sema &S, QualType self, Id name);
 };
 std::string spaceSymbol(const DeclContext *context);
 struct Space {

@@ -6,6 +6,35 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 nm="$(dirname "$2")/llvm-nm"
+cat >promise.c <<'EOF'
+typedef struct Item {
+  int value;
+} Item;
+
+interface Value {
+  int read(const Self* self);
+}
+
+impl Value for Item;
+impl Value for Item;
+
+int before(const Item* item) {
+  return item.read();
+}
+
+impl Value for Item {
+  int read(const Self* self) {
+    return self.value;
+  }
+}
+
+int main(void) {
+  Item item = {42};
+  return before(&item) != 42 || item.read() != 42;
+}
+EOF
+"$celta" cc -fcelta promise.c -o promise
+./promise
 "$celta" check "$dir/invalid.c" -Xclang -verify -Xclang -verify-ignore-unexpected=note
 # El SDK de Linux no trae el complemento LTO de GNU ld.
 if [ "$(uname)" = Linux ]; then lld=-fuse-ld=lld; else lld=; fi

@@ -142,6 +142,14 @@ opciones y el patrón de dependencias de CMake, Celta precompila esa cabecera
 una vez por configuración. Las cabeceras con declaraciones propias de Celta
 deben seguir incluyéndose como texto.
 
+Para compartir el análisis de una implementación entre consumidores, publica
+`impl I for Tipo;` en la cabecera y define el bloque una vez en una fuente
+de la biblioteca. Cuando solo depende de `Self` a través del puntero receptor,
+el compilador puede construir el prototipo concreto al llamarlo o al definirlo.
+Las firmas complejas, los atributos y el índice conservan la comprobación
+inmediata. El cuerpo se comprueba en su definición aunque ningún binario lo
+llame. Cada unidad mantiene su propio entorno de macros y tipos.
+
 Esta ruta es para compilaciones limpias con grafo estático. Comprueba que las
 salidas principales sean nuevas y estén dentro del directorio de compilación.
 Rechaza grafos incompletos, incluidas reglas sin entradas que Ninja omite al

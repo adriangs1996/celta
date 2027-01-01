@@ -345,13 +345,13 @@ StringRef operationShape(Sema &S, QualType T, const Interface &I, Id id) {
   if (!op.shape.empty())
     return op.shape;
   auto *required = I.methods.lookup(id);
-  if (op.external && !byAddress(required))
+  if (op.isPublic() && !byAddress(required))
     return op.shape = operationSymbol(U, T, id);
   op.shape =
       "celta.op." + U.id + "." + typeSymbol(U, T) + "." + id->getName().str();
   auto *fn =
-      op.external
-          ? op.external
+      op.isPublic()
+          ? op.prototype(S, T, id)
           : declareInstance(S, op.pattern,
                             T.getCanonicalType().getUnqualifiedType(), {});
   if (fn)
