@@ -118,7 +118,7 @@ opciones de destino y `-O3` por defecto.
 ## Compilar un proyecto
 
 En un directorio nuevo de CMake configurado con este Celta y el generador
-Ninja, `celta build [-jN] [--pch=cabecera] directorio` construye el destino
+Ninja, `celta build [-jN] [--shared-native [--keep-thin=archivo.a]] [--pch=cabecera] directorio` construye el destino
 `all`. Usa un árbol de confianza, ya que el comando ejecuta las órdenes del
 proyecto. Requiere un Ninja con `-t compdb-targets -x` y `-t graph`. Ninja solo
 exporta las órdenes y las dependencias. El [planificador](driver/build.cpp)
@@ -132,7 +132,7 @@ disponibles si es menor o se omite `-jN`. Las compilaciones directas de C y
 Celta se ejecutan en el proceso del compilador, cada una con su propio
 frontend. Las órdenes de enlace, de otros lenguajes y herramientas, y las
 que usan el índice o necesitan un intérprete conservan sus propios procesos.
-Se respetan las opciones de optimización y cada miembro de una biblioteca
+Se respeta el nivel de optimización y cada miembro de una biblioteca
 estática mantiene su objeto. La salida muestra los segundos transcurridos
 hasta cada enlace de Celta y hasta que termina el proyecto.
 
@@ -141,6 +141,26 @@ Con `--pch` indica una cabecera de C ordinario que ya se incluye con
 opciones y el patrón de dependencias de CMake, Celta precompila esa cabecera
 una vez por configuración. Las cabeceras con declaraciones propias de Celta
 deben seguir incluyéndose como texto.
+
+Con `--shared-native`, Celta cuenta una vez cada enlace que depende de un
+objeto, directamente o a través de un archivo `.a`. Si al menos dos enlaces
+lo comparten, las órdenes directas con `-flto=thin` pueden producir código
+nativo una sola vez. Así se conserva `-O3` y se evita repetir el backend
+para cada ejecutable. El resto de los objetos conserva ThinLTO y su caché.
+La salida indica cuántos objetos pasaron a código nativo.
+
+Esta opción limita el *inlining* entre módulos. El recuento usa las aristas
+del grafo, incluidas las de orden, antes de saber qué miembros se extraerán.
+Úsala cuando los consumidores acepten objetos nativos y mide también el
+programa resultante. Omítela si el proyecto necesita bitcode, instrumentación
+de programa completo o el mismo alcance de ThinLTO en todos los enlaces.
+
+Para conservar ThinLTO en una biblioteca de uso intensivo, añade a
+`--shared-native` la opción `--keep-thin=modules/base/memory/libmemory.a`,
+por ejemplo. Indica la ruta de salida de Ninja relativa al directorio de
+compilación. Puedes repetirla para otras bibliotecas. El driver comprueba
+que cada salida exista en el grafo antes de compilar y conserva las opciones
+originales de sus objetos.
 
 Para compartir el análisis de una implementación entre consumidores, publica
 `impl I for Tipo;` en la cabecera y define el bloque una vez en una fuente
@@ -185,6 +205,9 @@ Ambas mediciones incluyen la compilación, el enlace con ThinLTO y el
 empaquetado. El tiempo de Celta incluye la importación del grafo y la
 precompilación de `modules/banned.h`. Para medir la contribución de la
 cabecera, repite la prueba en otro directorio nuevo sin `--pch`.
+Para medir la reutilización entre enlaces, mantén la cabecera y añade
+`--shared-native` en un tercer directorio. Usa la misma revisión de Telar
+en cada comparación y una caché vacía de ThinLTO por directorio.
 
 ### Recibir órdenes por la entrada estándar
 

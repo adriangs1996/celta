@@ -102,6 +102,13 @@ its inputs are ready. Omit `-j8` to use the available logical processors.
 Use `--pch=path/to/header.h` to precompile a plain C header already supplied
 with `-include` across sources with matching flags.
 
+For projects with several ThinLTO links, `--shared-native` compiles shared
+objects to native code once at the requested optimization level. This limits
+cross-module inlining. Measure the resulting programs before adopting it.
+Add `--keep-thin=path/to/libhot.a` to retain ThinLTO for an archive's members.
+Use the archive's Ninja output path relative to the build directory. Repeat
+the option for each archive you want to keep in ThinLTO.
+
 This requires Ninja with `-t compdb-targets -x` and `-t graph`. The graph
 must be static. Celta does not enforce Ninja pools or write incremental
 build logs. Keep a separate tree for incremental builds with `cmake --build`.

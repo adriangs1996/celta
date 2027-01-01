@@ -38,6 +38,10 @@ reject_usage build
 reject_usage build -j0 .
 reject_usage build -j1 -j2 .
 reject_usage build --pch= .
+reject_usage build --shared-native --shared-native .
+reject_usage build --keep-thin=libparts.a .
+reject_usage build --shared-native --keep-thin= .
+reject_usage batch --shared-native
 reject_usage build dir1 dir2
 reject build .
 for action in check compile emit-llvm; do

@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
         << "Uso: celta init [--update] [carpeta]\n"
            "     celta {check|compile|emit-llvm} archivo.c [opciones]\n"
            "     celta cc [-fcelta [-fcelta-index]] [opciones]\n"
-           "     celta build [-jN] [--pch=cabecera] directorio-de-compilación\n"
+           "     celta build [-jN] [--shared-native [--keep-thin=archivo.a]] [--pch=cabecera] directorio-de-compilación\n"
            "     celta batch [-jN] < comandos.txt\n"
            "     celta lsp [--where] [directorio-de-compilación]\n"
            "     celta format [--check] archivo... | -\n"

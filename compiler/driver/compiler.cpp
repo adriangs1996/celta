@@ -137,7 +137,7 @@ static int runInvocation(const std::string &sdk,
     llvm::errs()
         << "Uso: celta {check|compile|emit-llvm} archivo.c [opciones]\n"
            "     celta cc [-fcelta [-fcelta-index]] [opciones]\n"
-           "     celta build [-jN] [--pch=cabecera] directorio-de-compilación\n"
+           "     celta build [-jN] [--shared-native [--keep-thin=archivo.a]] [--pch=cabecera] directorio-de-compilación\n"
            "     celta batch [-jN] < comandos.txt\n"
            "     celta lsp [directorio-de-compilación]\n"
            "     celta format [--check] archivo... | -\n"
@@ -293,12 +293,20 @@ int main(int argc, char **argv) {
   StringRef command = argc > 1 ? argv[1] : "";
   unsigned workers = 0;
   StringRef directory, header;
+  bool sharedNative = false;
+  SmallVector<StringRef> keepThin;
   auto validOptions = [&] {
     for (int i = 2; i < argc; ++i) {
       StringRef option = argv[i];
       if (!workers && option.consume_front("-j")) {
         if (option.getAsInteger(10, workers) || !workers)
           return false;
+      } else if (command == "build" && option == "--shared-native" && !sharedNative) {
+        sharedNative = true;
+      } else if (command == "build" && option.consume_front("--keep-thin=")) {
+        if (!option.ends_with(".a"))
+          return false;
+        keepThin.push_back(option);
       } else if (command == "build" && header.empty() && option.consume_front("--pch=")) {
         if (option.empty())
           return false;
@@ -308,7 +316,7 @@ int main(int argc, char **argv) {
       else
         return false;
     }
-    return command == "batch" || !directory.empty();
+    return command == "batch" || (!directory.empty() && (keepThin.empty() || sharedNative));
   };
   if ((command != "check" && command != "compile" && command != "emit-llvm" &&
        command != "cc" && command != "lsp" && command != "batch" && command != "build") ||
@@ -318,7 +326,7 @@ int main(int argc, char **argv) {
     llvm::errs()
         << "Uso: celta {check|compile|emit-llvm} archivo.c [opciones]\n"
            "     celta cc [-fcelta [-fcelta-index]] [opciones]\n"
-           "     celta build [-jN] [--pch=cabecera] directorio-de-compilación\n"
+           "     celta build [-jN] [--shared-native [--keep-thin=archivo.a]] [--pch=cabecera] directorio-de-compilación\n"
            "     celta batch [-jN] < comandos.txt\n"
            "     celta lsp [directorio-de-compilación]\n"
            "     celta format [--check] archivo... | -\n"
@@ -359,7 +367,8 @@ int main(int argc, char **argv) {
   };
   if (command == "build") {
     initNativeTarget();
-    return celta::buildProject(directory, include + "/../bin/celta", header, workers, compile);
+    return celta::buildProject(directory, include + "/../bin/celta", header, workers,
+                               sharedNative, keepThin, compile);
   }
   if (command == "batch") {
     std::string line;

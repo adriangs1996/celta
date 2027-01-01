@@ -8,5 +8,6 @@
 namespace celta {
 std::vector<std::string> commandArgs(llvm::StringRef line);
 int buildProject(llvm::StringRef directory, llvm::StringRef compiler, llvm::StringRef header,
-                 unsigned workers, llvm::function_ref<int(llvm::ArrayRef<std::string>)> compile);
+                 unsigned workers, bool sharedNative, llvm::ArrayRef<llvm::StringRef> keepThin,
+                 llvm::function_ref<int(llvm::ArrayRef<std::string>)> compile);
 } // namespace celta

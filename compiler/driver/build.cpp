@@ -175,6 +175,51 @@ bool readEdges(MemoryBuffer &text, std::vector<Job> &jobs) {
   return all_of(rules, [&](Node *node) { return resolve(resolve, *node); });
 }
 
+// Count each link once, even when it names both an archive and its members.
+bool shareNativeObjects(std::vector<Job> &jobs, ArrayRef<StringRef> keepThin) {
+  std::vector<unsigned> links(jobs.size());
+  for (auto &job : jobs) {
+    if (job.kind != Job::Link)
+      continue;
+    std::set<size_t> objects;
+    for (auto i : job.inputs) {
+      if (StringRef(jobs[i].output).ends_with(".a"))
+        objects.insert(jobs[i].inputs.begin(), jobs[i].inputs.end());
+      else if (jobs[i].kind == Job::Object)
+        objects.insert(i);
+    }
+    for (auto i : objects)
+      ++links[i];
+  }
+  for (auto archive : keepThin) {
+    auto it = find_if(jobs, [&](const Job &job) { return job.output == archive; });
+    if (it == jobs.end()) {
+      errs() << "celta: unknown archive in --keep-thin: " << archive << '\n';
+      return false;
+    }
+    for (auto i : it->inputs)
+      links[i] = 0;
+  }
+  size_t count = 0;
+  for (auto [i, job] : enumerate(jobs)) {
+    auto &args = job.args;
+    if (links[i] < 2 || !is_contained(args, "-flto=thin"))
+      continue;
+    // CFI and whole-program instrumentation require bitcode at every link.
+    if (any_of(args, [](StringRef arg) {
+          return arg.contains("cfi") || arg.contains("whole-program") ||
+                 arg.starts_with("-fsanitize=type") || arg.contains("lto-unit") ||
+                 (arg.contains("lto") && arg.starts_with("-f") && arg != "-flto=thin") ||
+                 arg == "-Xclang" || arg.starts_with("@");
+        }))
+      continue;
+    llvm::erase(args, "-flto=thin");
+    ++count;
+  }
+  outs() << count << " shared native objects\n";
+  return true;
+}
+
 // Only reuse a requested plain C header with identical flags, before any
 // generated inputs. The tail is CMake's per-source dependency and output list.
 size_t precompile(std::vector<Job> &jobs, StringRef header) {
@@ -323,7 +368,8 @@ int execute(std::vector<Job> &jobs, unsigned workers, Clock::time_point start,
 }
 } // namespace
 
-int buildProject(StringRef directory, StringRef compiler, StringRef header, unsigned workers,
+int buildProject(StringRef directory, StringRef compiler, StringRef header,
+                 unsigned workers, bool sharedNative, llvm::ArrayRef<llvm::StringRef> keepThin,
                  function_ref<int(ArrayRef<std::string>)> compile) {
   auto start = Clock::now();
   SmallString<256> path;
@@ -366,6 +412,8 @@ int buildProject(StringRef directory, StringRef compiler, StringRef header, unsi
       errs() << "celta: expected a new output inside the build directory: " << job.output << '\n';
       return 1;
     }
+  if (sharedNative && !shareNativeObjects(jobs, keepThin))
+    return 1;
   size_t headers = header.empty() ? 0 : precompile(jobs, path);
   if (headers && !fresh(".celta-pch")) {
     errs() << "celta: expected a new .celta-pch directory\n";

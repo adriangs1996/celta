@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 celta=$1
+bin=$(dirname "$2")
 ninja=$(command -v ninja) || exit 77
 "$ninja" -t list 2>&1 | grep -q compdb-targets || exit 77
 tmp=$(mktemp -d)
@@ -28,6 +29,34 @@ grep -q '5 compilations, 1 precompiled headers, 1 links' log
 if "$celta" build 'fresh tree' 2>log; then exit 1; fi
 grep -q 'expected a new output' log
 './fresh tree/example'
+
+# Two links share the archive, each main stays in ThinLTO.
+cat >>CMakeLists.txt <<'EOF'
+target_compile_options(parts PRIVATE -flto=thin)
+add_executable(other main.c)
+target_link_libraries(other PRIVATE parts)
+foreach(target example other)
+  target_compile_options(${target} PRIVATE -flto=thin)
+  target_link_options(${target} PRIVATE -flto=thin)
+endforeach()
+EOF
+cmake -G Ninja -B hybrid -DCMAKE_C_COMPILER="$celta;cc" -DCMAKE_BUILD_TYPE=Release
+"$celta" build --shared-native -j2 --pch="$root/shared.h" hybrid >log
+grep -qx '4 shared native objects' log
+"$bin/llvm-dis" hybrid/CMakeFiles/example.dir/main.c.o -o /dev/null
+"$bin/llvm-readobj" --file-headers hybrid/CMakeFiles/parts.dir/file_1.c.o | grep '^Format:'
+./hybrid/example
+./hybrid/other
+
+cmake -G Ninja -B keep -DCMAKE_C_COMPILER="$celta;cc" -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_AR="$bin/llvm-ar" -DCMAKE_RANLIB="$bin/llvm-ranlib"
+if "$celta" build --shared-native --keep-thin=missing.a keep 2>log; then exit 1; fi
+grep -q 'unknown archive' log
+"$celta" build --shared-native --keep-thin=libparts.a -j2 keep >log
+grep -qx '0 shared native objects' log
+"$bin/llvm-dis" keep/CMakeFiles/parts.dir/file_1.c.o -o /dev/null
+./keep/example
+./keep/other
 
 printf 'CMAKE_C_COMPILER:STRING=%s\nCMAKE_MAKE_PROGRAM:FILEPATH=%s\n' "$celta" "$ninja" >CMakeCache.txt
 cat >build.ninja <<'EOF'
