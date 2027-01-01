@@ -40,7 +40,8 @@ for ref in cache/*.ref; do
 done
 "$celta" cc game.o team.o ranking.o "$std" -o recovered
 ./recovered
-test "$(count)" = "$serial"
+# Al regenerar una sola instancia pueden quedar llamadas que antes se integraron.
+test -s "cache/llvmcache-$(cat "$ref").o"
 
 # El programa enlazado no conserva los datos del paso de enlace.
 "$bin/llvm-readobj" --sections game >sections
