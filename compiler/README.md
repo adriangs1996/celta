@@ -150,6 +150,11 @@ Las firmas complejas, los atributos y el índice conservan la comprobación
 inmediata. El cuerpo se comprueba en su definición aunque ningún binario lo
 llame. Cada unidad mantiene su propio entorno de macros y tipos.
 
+Al generar código optimizado de Celta, el frontend ejecuta la eliminación
+de globales muertos de LLVM después de preparar las definiciones diferidas
+y antes de las pasadas por función. Así puede descartar grupos privados
+sin referencias desde el resto del módulo, incluidos ciclos internos.
+
 Esta ruta es para compilaciones limpias con grafo estático. Comprueba que las
 salidas principales sean nuevas y estén dentro del directorio de compilación.
 Rechaza grafos incompletos, incluidas reglas sin entradas que Ninja omite al

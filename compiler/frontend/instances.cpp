@@ -18,6 +18,7 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/xxhash.h"
+#include "llvm/Transforms/IPO/GlobalDCE.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
@@ -179,8 +180,11 @@ public:
       compiler.getCodeGenOpts().PassBuilderCallbacks.push_back(
           [this](llvm::PassBuilder &builder) {
             builder.registerPipelineStartEPCallback(
-                [this](llvm::ModulePassManager &passes, llvm::OptimizationLevel) {
+                [this](llvm::ModulePassManager &passes, llvm::OptimizationLevel level) {
                   passes.addPass(Finish{this});
+                  // Removing deferred bodies can leave private cycles without a caller.
+                  if (level != llvm::OptimizationLevel::O0)
+                    passes.addPass(llvm::GlobalDCEPass());
                 });
           });
   }
