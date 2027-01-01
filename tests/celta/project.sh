@@ -100,6 +100,7 @@ if ls "$pkg"/lib*/libcelta_std.thread.a >/dev/null 2>&1; then
         cmake --build $sanitizer --parallel 2 >/dev/null
         status=0
         ./$sanitizer/checked $sanitizer >log 2>&1 || status=$?
+        echo "$sanitizer: exit $status"
         cat log
         test "$status" != 0
         case $sanitizer in

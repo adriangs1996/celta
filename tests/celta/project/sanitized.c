@@ -1,10 +1,12 @@
 #include <pthread.h>
 #include <std/queue.h>
 #include <std/text.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 static uint8_t shared[] = "12";
+static atomic_bool changed;
 static std::Queue<uint8_t> ready;
 static int handed;
 
@@ -22,6 +24,7 @@ static void* take(void* unused) {
 static void* change(void* unused) {
   (void)unused;
   shared[0] = '3';
+  atomic_store_explicit(&changed, true, memory_order_relaxed);
   return nullptr;
 }
 
@@ -54,6 +57,10 @@ int main(int argc, char** argv) {
   bool racing = argc > 1;
   if (racing && pthread_create(&thread, nullptr, change, nullptr)) {
     return 2;
+  }
+
+  // Espera al escritor sin sincronizar los accesos a shared que TSan debe detectar.
+  while (racing && !atomic_load_explicit(&changed, memory_order_relaxed)) {
   }
 
   bool parsed = std::parse_uint({shared, 2}, 10, 99, &value);
