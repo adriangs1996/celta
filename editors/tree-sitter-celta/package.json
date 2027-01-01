@@ -1,6 +1,6 @@
 {
   "name": "tree-sitter-celta",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "license": "MIT",
   "description": "Celta (C23 + generics, methods, interfaces, bounds, namespaces) grammar for tree-sitter",
   "main": "grammar.js",

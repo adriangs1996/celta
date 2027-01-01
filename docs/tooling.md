@@ -1,6 +1,6 @@
 # Building and using Celta
 
-[Install](#install-from-source) · [CMake](#cmake-projects) · [Compiler](#compiler-commands) · [Editor](#editor-support) · [Tests](#build-and-test) · [Docker](#docker) · [Releases](#releases)
+[Install](#install-from-source) · [Native builds](#native-projects) · [CMake](#cmake-projects) · [Compiler](#compiler-commands) · [Editor](#editor-support) · [Tests](#build-and-test) · [Docker](#docker) · [Releases](#releases)
 
 ## Install from source
 
@@ -41,10 +41,40 @@ the assembler for `.s` and `.S` inputs. When built with the LLD libraries,
 Celta can link executables in process. Other macOS builds use the system
 linker by default.
 
+## Native projects
+
+The installed SDK builds projects without CMake or Ninja. Run the following
+in a directory where you want to create a project.
+
+```sh
+celta init demo
+cd demo
+celta build --release -j8
+./out/celta-release/demo
+```
+
+The generated [`build.c`](../cmake/init/build.c) is a Celta program. Celta
+compiles it for the host and runs it with your permissions on every build.
+Use these commands only in trusted projects.
+
+- Use the [build API](../include/celta/build.h) to declare executables,
+  libraries, generators, and tests. Use `celta build --target name` to build
+  one product and its dependencies. The default output is `out/celta-debug/`.
+- Run `celta test` to build and run the declared tests, or
+  `celta test --target name` to run a single test.
+- Run the same command again to reuse unchanged outputs. Set
+  `CELTA_BUILD_TRACE=1` to see why actions ran in `.celta/trace.json` under
+  the output directory. That directory also contains `compile_commands.json`
+  and `products.json`.
+
+See the [build guide](../compiler/README.md#compilar-un-proyecto) for a
+multi-target example and the [Telar measurements](rendimiento-telar.md)
+for a clean build comparison.
+
 ## CMake projects
 
-Run `celta init demo` to create a project, or `celta init` in an existing
-project. If there is a `CMakeLists.txt`, Celta leaves it intact and prints
+Run `celta init` in an existing project with a `CMakeLists.txt`.
+Celta leaves the file intact and prints
 the lines to add. Include the generated helper **before** `project()` and
 configure in a fresh build directory.
 
@@ -64,7 +94,7 @@ cmake --build demo/build
 ```
 
 - Set `CELTA_PREFIX` to select an installation. Before 1.0, a new minor
-  version may break compatibility. A request for 0.1 accepts 0.1.3 and
+  version may break compatibility. A request for 0.1 accepts 0.1.4 and
   rejects 0.2.0. Replacing the compiler in place triggers a rebuild.
 - Linking `CELTA::std` enables `-fcelta` for the target's C sources. Other
   targets can keep using plain C. C++ and Objective-C sources use their
@@ -87,8 +117,8 @@ cmake --build demo/build
 ### Clean project builds
 
 For a trusted project, configure a new directory with CMake, Ninja and
-the same Celta installation you will use to build it. For example, after
-`celta init demo`, run
+the same Celta installation you will use to build it. For a CMake project
+in `demo/` with the configuration above, run
 
 ```sh
 cmake -G Ninja -S demo -B demo/release -DCMAKE_BUILD_TYPE=Release
@@ -300,14 +330,14 @@ Build either image from the repository root on Linux or Docker Desktop.
 Both install Celta in `/usr/local` and include CMake and Ninja.
 
 ```sh
-docker build -f packaging/Dockerfile -t celta:0.1.3 .
-docker build -f packaging/Dockerfile --build-arg LIBC=alpine -t celta:0.1.3-alpine .
+docker build -f packaging/Dockerfile -t celta:0.1.4 .
+docker build -f packaging/Dockerfile --build-arg LIBC=alpine -t celta:0.1.4-alpine .
 ```
 
-From a client project, mount the sources and use a separate Linux build directory.
+From a project with a `build.c` file, mount the sources and build inside the container.
 
 ```sh
-docker run --rm -v "$PWD:/src" -w /src celta:0.1.3 sh -c 'cmake -B build/linux -G Ninja && cmake --build build/linux'
+docker run --rm -v "$PWD:/src" -w /src celta:0.1.4 celta build
 ```
 
 The [CI workflow](../.github/workflows/ci.yml) tests pull requests and
@@ -324,12 +354,12 @@ five SDK archives as artifacts. Locally, `sh packaging/check.sh "$prefix"`
 creates the host archive under `dist/` and tests it.
 
 Pushing a tag `vX.Y.Z` matching [CMakeLists.txt](../CMakeLists.txt) triggers
-publication after tests pass. For example, `v0.1.3` produces these assets.
+publication after tests pass. For example, `v0.1.4` produces these assets.
 
-- GitHub Release with `SHA256SUMS`, `celta-0.1.3-macos-arm64.tar.xz`, and
-  `celta-0.1.3-{linux,alpine}-{x86_64,aarch64}.tar.xz`.
-- GHCR images `ghcr.io/adriangs1996/celta:0.1.3` (glibc) and
-  `ghcr.io/adriangs1996/celta:0.1.3-alpine` (musl), each for amd64 and arm64.
+- GitHub Release with `SHA256SUMS`, `celta-0.1.4-macos-arm64.tar.xz`, and
+  `celta-0.1.4-{linux,alpine}-{x86_64,aarch64}.tar.xz`.
+- GHCR images `ghcr.io/adriangs1996/celta:0.1.4` (glibc) and
+  `ghcr.io/adriangs1996/celta:0.1.4-alpine` (musl), each for amd64 and arm64.
 
 For the first release, set the [package visibility](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#pushing-container-images)
 to public under **Packages → celta → Package settings** so Telar can pull
