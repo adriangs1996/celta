@@ -1,3 +1,4 @@
+#include "build.h"
 #include "consumers.h"
 #include "cache.h"
 #include "link.h"
@@ -17,6 +18,7 @@
 #include "llvm/Support/Program.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/TargetSelect.h"
+#include "llvm/Support/ThreadPool.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/VCSRevision.h"
 #include "llvm/TargetParser/Host.h"
@@ -24,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -110,10 +113,14 @@ static int runInvocation(const std::string &sdk,
                          const std::string &include, const std::string &triple,
                          llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> vfs,
                          bool hasSpanHeader, ArrayRef<std::string> rawArgs,
-                         celta::InstanceModule *module = nullptr) {
+                         celta::InstanceModule *module = nullptr, bool worker = false) {
   if (rawArgs.empty())
     return 2;
   StringRef command = rawArgs.front();
+  if (worker && command != "cc") {
+    llvm::errs() << "celta: parallel batch expects independent cc -c commands\n";
+    return 1;
+  }
   std::optional<frontend::ActionKind> action;
   std::vector<std::string> args{include + "/../bin/celta", "-O3"};
   if (command == "check") {
@@ -130,7 +137,8 @@ static int runInvocation(const std::string &sdk,
     llvm::errs()
         << "Uso: celta {check|compile|emit-llvm} archivo.c [opciones]\n"
            "     celta cc [-fcelta [-fcelta-index]] [opciones]\n"
-           "     celta batch < comandos.txt\n"
+           "     celta build [-jN] [--pch=cabecera] directorio-de-compilación\n"
+           "     celta batch [-jN] < comandos.txt\n"
            "     celta lsp [directorio-de-compilación]\n"
            "     celta format [--check] archivo... | -\n"
            "     celta --version\n";
@@ -162,6 +170,13 @@ static int runInvocation(const std::string &sdk,
     llvm::logAllUnhandledErrors(std::move(error), llvm::errs(), "celta: ");
     return 1;
   }
+  // The coordinator owns stdin and stdout. Indexing installs process-wide crash handlers.
+  if (worker && llvm::any_of(commandLine, [](StringRef arg) {
+        return arg == "-" || arg == "-fcelta-index" || arg == "-###";
+      })) {
+    llvm::errs() << "celta: incompatible option for parallel compilation\n";
+    return 1;
+  }
   celta::Session base;
   auto compile = [&](ArrayRef<const char *> args) -> int {
     std::shared_ptr<CompilerInvocation> invocation(
@@ -169,6 +184,19 @@ static int runInvocation(const std::string &sdk,
     if (!invocation || diagnostics->hasErrorOccurred())
       return 1;
     auto &fopts = invocation->getFrontendOpts();
+    if (worker) {
+      auto &deps = invocation->getDependencyOutputOpts();
+      bool output = fopts.ProgramAction == frontend::EmitObj ||
+                    fopts.ProgramAction == frontend::EmitBC ||
+                    fopts.ProgramAction == frontend::GeneratePCH;
+      if (!output || fopts.Inputs.size() != 1 || fopts.OutputFile.empty() ||
+          fopts.OutputFile == "-" || invocation->getCodeGenOpts().TimePasses ||
+          deps.OutputFile == "-" || deps.ShowIncludesDest == ShowIncludesDestination::Stdout ||
+          fopts.ShowHelp || fopts.ShowVersion || fopts.ShowStats) {
+        llvm::errs() << "celta: expected a single object or precompiled header on disk\n";
+        return 1;
+      }
+    }
     if (action && (fopts.ProgramAction != *action || fopts.Inputs.size() != 1)) {
       llvm::errs() << "celta: incompatible action or multiple inputs\n";
       return 1;
@@ -221,7 +249,11 @@ static int runInvocation(const std::string &sdk,
   if (!jobs || diagnostics->hasErrorOccurred())
     return 1;
   base.options = celta::moduleOptions(jobs->getArgs());
-  if (!action && !module) {
+  if (worker && (jobs->getJobs().size() != 1 || !jobs->getArgs().hasArg(options::OPT_c))) {
+    llvm::errs() << "celta: expected one compilation per command\n";
+    return 1;
+  }
+  if (!action && !module && !worker) {
     auto generate = [&](celta::InstanceModule &instance, StringRef text) {
       auto &session = instance.session;
       auto path = "/celta-" + celta::digest(session.unit) + ".i";
@@ -249,17 +281,45 @@ static int runInvocation(const std::string &sdk,
   return compile(*cc1);
 }
 
+std::vector<std::string> celta::commandArgs(StringRef line) {
+  llvm::BumpPtrAllocator alloc;
+  llvm::StringSaver saver(alloc);
+  SmallVector<const char *> parsed;
+  llvm::cl::TokenizeGNUCommandLine(line, saver, parsed);
+  return {parsed.begin(), parsed.end()};
+}
+
 int main(int argc, char **argv) {
   StringRef command = argc > 1 ? argv[1] : "";
+  unsigned workers = 0;
+  StringRef directory, header;
+  auto validOptions = [&] {
+    for (int i = 2; i < argc; ++i) {
+      StringRef option = argv[i];
+      if (!workers && option.consume_front("-j")) {
+        if (option.getAsInteger(10, workers) || !workers)
+          return false;
+      } else if (command == "build" && header.empty() && option.consume_front("--pch=")) {
+        if (option.empty())
+          return false;
+        header = option;
+      } else if (command == "build" && !option.starts_with("-") && !option.empty() && directory.empty())
+        directory = option;
+      else
+        return false;
+    }
+    return command == "batch" || !directory.empty();
+  };
   if ((command != "check" && command != "compile" && command != "emit-llvm" &&
-       command != "cc" && command != "lsp" && command != "batch") ||
+       command != "cc" && command != "lsp" && command != "batch" && command != "build") ||
       (command == "lsp"     ? argc > 3
-       : command == "batch" ? argc != 2
+       : command == "batch" || command == "build" ? !validOptions()
                             : argc < 3)) {
     llvm::errs()
         << "Uso: celta {check|compile|emit-llvm} archivo.c [opciones]\n"
            "     celta cc [-fcelta [-fcelta-index]] [opciones]\n"
-           "     celta batch < comandos.txt\n"
+           "     celta build [-jN] [--pch=cabecera] directorio-de-compilación\n"
+           "     celta batch [-jN] < comandos.txt\n"
            "     celta lsp [directorio-de-compilación]\n"
            "     celta format [--check] archivo... | -\n"
            "     celta --version\n";
@@ -293,27 +353,47 @@ int main(int argc, char **argv) {
   auto vfs = llvm::vfs::getRealFileSystem();
   std::string triple = llvm::sys::getDefaultTargetTriple();
   bool hasSpanHeader = llvm::sys::fs::is_regular_file(include + "/std/span.h");
+  auto compile = [&](ArrayRef<std::string> args) {
+    return runInvocation(sdk, include, triple, llvm::vfs::createPhysicalFileSystem(), hasSpanHeader,
+                         args, nullptr, true);
+  };
+  if (command == "build") {
+    initNativeTarget();
+    return celta::buildProject(directory, include + "/../bin/celta", header, workers, compile);
+  }
   if (command == "batch") {
     std::string line;
     int status = 0;
+    size_t number = 0;
+    std::mutex report;
+    std::optional<llvm::DefaultThreadPool> pool;
+    if (workers) {
+      initNativeTarget();
+      std::cin.tie(nullptr);
+      auto strategy = llvm::hardware_concurrency(workers);
+      strategy.Limit = true;
+      pool.emplace(strategy);
+    }
     while (std::getline(std::cin, line)) {
       StringRef trimmed = StringRef(line).trim();
       if (trimmed.empty() || trimmed.starts_with("#"))
         continue;
-      llvm::BumpPtrAllocator alloc;
-      llvm::StringSaver saver(alloc);
-      SmallVector<const char *> parsed;
-      llvm::cl::TokenizeGNUCommandLine(trimmed, saver, parsed);
-      if (parsed.empty())
+      auto jobArgs = celta::commandArgs(trimmed);
+      if (jobArgs.empty())
         continue;
-      std::vector<std::string> jobArgs;
-      jobArgs.reserve(parsed.size());
-      for (const char *arg : parsed)
-        jobArgs.emplace_back(arg);
-      if (int rc = runInvocation(sdk, include, triple, vfs, hasSpanHeader,
-                                 jobArgs))
+      if (pool) {
+        pool->async([&, id = ++number, args = std::move(jobArgs)] {
+          int rc = compile(args);
+          std::lock_guard lock(report);
+          if (rc)
+            status = rc;
+          std::cout << id << ' ' << rc << std::endl;
+        });
+      } else if (int rc = runInvocation(sdk, include, triple, vfs, hasSpanHeader, jobArgs))
         status = rc;
     }
+    if (pool)
+      pool->wait();
     return status;
   }
   std::vector<std::string> rawArgs;

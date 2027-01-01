@@ -84,6 +84,29 @@ cmake --build demo/build
   installed version. Review local edits before using `celta init --update`,
   which replaces those files.
 
+### Clean project builds
+
+For a trusted project, configure a new directory with CMake, Ninja and
+the same Celta installation you will use to build it. For example, after
+`celta init demo`, run
+
+```sh
+cmake -G Ninja -S demo -B demo/release -DCMAKE_BUILD_TYPE=Release
+celta build -j8 demo/release
+./demo/release/demo
+```
+
+Celta imports the commands and dependencies for `all` from Ninja. It runs
+independent C and Celta compilations in parallel and starts each link when
+its inputs are ready. Omit `-j8` to use the available logical processors.
+Use `--pch=path/to/header.h` to precompile a plain C header already supplied
+with `-include` across sources with matching flags.
+
+This requires Ninja with `-t compdb-targets -x` and `-t graph`. The graph
+must be static. Celta does not enforce Ninja pools or write incremental
+build logs. Keep a separate tree for incremental builds with `cmake --build`.
+See the [scheduler and graph requirements](../compiler/README.md#compilar-un-proyecto).
+
 ## Compiler commands
 
 From the repository root, use the installed SDK to build the

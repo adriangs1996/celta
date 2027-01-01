@@ -1,4 +1,5 @@
 add_executable(celta-compiler lsp.cpp analysis.cpp process.cpp project.cpp database.cpp format/format.cpp
+    "${PROJECT_SOURCE_DIR}/compiler/driver/build.cpp"
     "${PROJECT_SOURCE_DIR}/compiler/driver/compiler.cpp"
     "${PROJECT_SOURCE_DIR}/compiler/driver/link.cpp"
     "${PROJECT_SOURCE_DIR}/compiler/driver/program.cpp")
@@ -171,6 +172,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     celta_test(V-02 abi)
     celta_test(D-03 cc)
     celta_test(D-04 workflow)
+    celta_test(D-05 build)
+    set_tests_properties(celta.frontend.D-05 PROPERTIES SKIP_RETURN_CODE 77)
     celta_test(P-01 platform)
     celta_test(P-02 package "${PROJECT_BINARY_DIR}")
     celta_test(T-01 cmake "${PROJECT_BINARY_DIR}")

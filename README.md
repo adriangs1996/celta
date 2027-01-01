@@ -211,6 +211,10 @@ cmake --build demo/build
 ./demo/build/demo
 ```
 
+For a clean build with CMake and Ninja, you can have Celta schedule the
+[whole project](docs/tooling.md#clean-project-builds), including links.
+Use a separate build directory for incremental builds with `cmake --build`.
+
 ## Explore further
 
 - [Build and test the SDK](docs/tooling.md) with CMake or Docker and set up the formatter, LSP, and Neovim.

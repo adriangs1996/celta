@@ -115,7 +115,78 @@ en un mismo módulo. El ejecutable de
 ThinLTO se aplican al compilador anfitrión. Los programas conservan sus
 opciones de destino y `-O3` por defecto.
 
+## Compilar un proyecto
+
+En un directorio nuevo de CMake configurado con este Celta y el generador
+Ninja, `celta build [-jN] [--pch=cabecera] directorio` construye el destino
+`all`. Usa un árbol de confianza, ya que el comando ejecuta las órdenes del
+proyecto. Requiere un Ninja con `-t compdb-targets -x` y `-t graph`. Ninja solo
+exporta las órdenes y las dependencias. El [planificador](driver/build.cpp)
+resuelve los alias, las dependencias de orden y las salidas secundarias.
+Da prioridad a los requisitos de los enlaces con más dependencias y empieza
+cada enlace en cuanto tiene sus entradas. Si falla una tarea deja de lanzar
+trabajos y espera a los que están en curso.
+
+El límite de trabajos simultáneos es `N` o el número de procesadores lógicos
+disponibles si es menor o se omite `-jN`. Las compilaciones directas de C y
+Celta se ejecutan en el proceso del compilador, cada una con su propio
+frontend. Las órdenes de enlace, de otros lenguajes y herramientas, y las
+que usan el índice o necesitan un intérprete conservan sus propios procesos.
+Se respetan las opciones de optimización y cada miembro de una biblioteca
+estática mantiene su objeto. La salida muestra los segundos transcurridos
+hasta cada enlace de Celta y hasta que termina el proyecto.
+
+Con `--pch` indica una cabecera de C ordinario que ya se incluye con
+`-include`. Si al menos cuatro fuentes independientes comparten las mismas
+opciones y el patrón de dependencias de CMake, Celta precompila esa cabecera
+una vez por configuración. Las cabeceras con declaraciones propias de Celta
+deben seguir incluyéndose como texto.
+
+Esta ruta es para compilaciones limpias con grafo estático. Comprueba que las
+salidas principales sean nuevas y estén dentro del directorio de compilación.
+Rechaza grafos incompletos, incluidas reglas sin entradas que Ninja omite al
+exportar las órdenes. No reproduce los límites por grupo de Ninja ni mantiene
+sus registros incrementales. Usa `cmake --build` en un directorio separado para
+recompilar tras editar las fuentes.
+
 ### Medir con Telar
+
+Para medir la compilación limpia de **todo Telar**, prepara el árbol C23 con
+sus dependencias externas y apunta `CELTA_PREFIX` al SDK que quieras probar.
+Usa dos directorios nuevos, el mismo preset Release y el mismo número de
+procesadores lógicos. Desde la raíz de Celta ejecuta
+
+```sh
+work=$(mktemp -d)
+export PATH="$TELAR/.toolchain/bin:$PATH"
+for mode in ninja celta; do
+  (cd "$TELAR" && CELTA_CACHE_DIR="$work/setup-$mode" cmake --preset release \
+    -B "$work/$mode" -DCELTA_PREFIX="$CELTA_PREFIX" -DTELAR_THIN_LTO=ON)
+done
+time env CELTA_CACHE_DIR="$work/ninja/celta-cache" ninja -C "$work/ninja" -j "$(getconf _NPROCESSORS_ONLN)"
+time env CELTA_CACHE_DIR="$work/celta/celta-cache" "$CELTA_PREFIX/bin/celta" build \
+  -j"$(getconf _NPROCESSORS_ONLN)" --pch="$TELAR/modules/banned.h" "$work/celta"
+```
+
+Ambas mediciones incluyen la compilación, el enlace con ThinLTO y el
+empaquetado. El tiempo de Celta incluye la importación del grafo y la
+precompilación de `modules/banned.h`. Para medir la contribución de la
+cabecera, repite la prueba en otro directorio nuevo sin `--pch`.
+
+### Recibir órdenes por la entrada estándar
+
+`celta batch -j8` mantiene un proceso con hasta ocho compilaciones en paralelo.
+Recibe por la entrada estándar una orden `cc -c` por línea, con una fuente y
+una salida en disco, sea un objeto o una cabecera precompilada. Cada orden
+debe tener sus entradas disponibles y sus propias salidas, incluidos los
+archivos de dependencias. Al terminar escribe en la salida estándar el número
+de orden a partir de uno y el código de salida, separados por un espacio.
+Las líneas vacías y los comentarios no cuentan. El coordinador puede enviar
+otra orden en cuanto recibe un resultado. Diagnósticos y errores van por la
+salida de error. Con `celta batch` sin `-j` las órdenes se ejecutan en serie y
+pueden depender de las anteriores.
+
+### Medir componentes y Lua
 
 Con `TELAR` apuntando al árbol C23 con los módulos de memoria, texto y JSON,
 `CC` al Clang del SDK y `GCC` a GCC, ejecuta desde la raíz de Celta
