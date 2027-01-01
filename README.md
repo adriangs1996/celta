@@ -104,6 +104,18 @@ Include `rank.h` in both `league.c` and `rank.c`. In `rank.c`, reopen
 against the interface. It accepts `a.score()` and rejects `a.wins` because
 `Scored` only guarantees a `score` method.
 
+Pass both sources to the driver to build the program at the default
+optimization level of `-O3`. Celta can reuse [cached objects](docs/tooling.md#compiler-commands)
+across builds.
+
+```sh
+celta cc -fcelta league.c rank.c -o league
+./league
+# Owls
+```
+
+To keep separate object files, compile each source with `-c`.
+
 ```sh
 celta cc -fcelta -c league.c -o league.o
 celta cc -fcelta -c rank.c -o rank.o

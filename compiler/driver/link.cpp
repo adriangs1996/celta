@@ -7,23 +7,21 @@
 #include "clang/Options/Options.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/BinaryFormat/Magic.h"
-#include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Object/Archive.h"
+#include "llvm/Object/IRObjectFile.h"
 #include "llvm/Object/ArchiveWriter.h"
 #include "llvm/Object/MachO.h"
 #include "llvm/Object/MachOUniversal.h"
 #include "llvm/Object/ObjectFile.h"
-#include "llvm/Support/CachePruning.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
-#include "llvm/Support/Program.h"
-#include "llvm/Support/Threading.h"
+#include "llvm/Support/Parallel.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
 #include <map>
@@ -79,15 +77,16 @@ std::vector<std::string> render(const llvm::opt::ArgList &args,
 struct Found {
   Bundle bundle;
   std::string origin, key, results;
+  std::unique_ptr<InstanceModule> active;
 };
 
 class Link {
   driver::Compilation &compilation;
   driver::Command &command;
+  Prepare prepare;
   Triple triple;
   std::string cache, stamp;
   std::vector<std::string> options;
-  std::vector<std::unique_ptr<MemoryBuffer>> buffers;
   std::map<std::string, std::unique_ptr<Found>> bundles;
   std::map<std::string, Found *> generics;
   std::vector<std::string> exported;
@@ -99,12 +98,80 @@ class Link {
   std::vector<Asked> queue;
   std::vector<std::string> origins;
   std::set<std::string> asked;
-  std::map<std::string, std::string> results;
+  std::map<std::string, std::string> results, resultKeys;
+
+  struct Member {
+    std::vector<std::string> needs;
+    bool active = false;
+  };
+  std::vector<Member> members;
+  std::map<std::string, size_t> providers;
+  std::map<std::string, Request> recipes;
+  std::vector<std::string> roots;
+  std::set<std::string> loaded;
+  bool force = false;
+  std::set<std::string> forced;
+
+  // Native references survive optimization. The metadata only describes how to
+  // satisfy them, including operations on private types from another module.
+  void activate(size_t index) {
+    auto &member = members[index];
+    if (member.active)
+      return;
+    member.active = true;
+    llvm::append_range(roots, member.needs);
+  }
+
+  void resolve() {
+    while (!roots.empty()) {
+      auto name = std::move(roots.back());
+      roots.pop_back();
+      if (auto it = providers.find(name); it != providers.end() && !loaded.contains(name))
+        activate(it->second);
+      if (auto it = recipes.find(name); it != recipes.end() && asked.insert(name).second)
+        queue.push_back({it->second, origins});
+    }
+  }
+
+  void symbols(const object::SymbolicFile &file, bool lazy) {
+    members.emplace_back();
+    auto index = members.size() - 1;
+    for (auto symbol : file.symbols()) {
+      using S = object::BasicSymbolRef;
+      auto flags = symbol.getFlags();
+      if (!flags) {
+        consumeError(flags.takeError());
+        continue;
+      }
+      if (!(*flags & S::SF_Global) || (*flags & S::SF_FormatSpecific))
+        continue;
+      std::string name;
+      raw_string_ostream out(name);
+      if (auto error = symbol.printName(out)) {
+        consumeError(std::move(error));
+        continue;
+      }
+      if (*flags & S::SF_Undefined) {
+        if (!(*flags & S::SF_Weak))
+          members.back().needs.push_back(name);
+      } else if (lazy)
+        providers.try_emplace(name, index);
+      else
+        loaded.insert(name);
+    }
+  }
 
   void addRequests(StringRef text) {
+    auto index = members.size() - 1;
+    bool indexed = false;
     while (!text.empty()) {
       auto [line, rest] = text.split('\n');
       text = rest;
+      if (line.consume_front("!")) {
+        providers.try_emplace(line.str(), index);
+        indexed = true;
+        continue;
+      }
       auto [generic, shapes] = line.split(' ');
       if (generic.consume_front("=")) {
         auto [it, fresh] = results.try_emplace(generic.str(), shapes.str());
@@ -112,8 +179,18 @@ class Link {
           it->second.clear();
         continue;
       }
-      if (!shapes.empty() && asked.insert(line.str()).second)
-        queue.push_back({{generic.str(), shapes.str(), {}}, origins});
+      if (shapes.empty())
+        continue;
+      Request request{generic.str(), shapes.str(), {}};
+      auto symbol = request.symbol();
+      recipes.try_emplace(symbol, request);
+      if (generic.starts_with("@")) {
+        resultKeys.try_emplace(generic.drop_front().str(), shapes.str());
+        members.back().needs.push_back(symbol);
+        if (!indexed)
+          roots.push_back(symbol); // Older objects lack the deferred symbol index.
+        indexed = false;
+      }
     }
   }
 
@@ -142,32 +219,34 @@ class Link {
     return true;
   }
 
-  bool addBitcode(MemoryBufferRef buffer, bool direct) {
-    // Reading a whole module only to find nothing is the common case.
-    if (!buffer.getBuffer().contains("celta.embedded"))
-      return true;
+  bool addBitcode(MemoryBufferRef buffer, bool direct, bool lazy) {
     LLVMContext context;
-    auto module = getLazyBitcodeModule(buffer, context, true);
-    if (!module) {
-      consumeError(module.takeError());
+    auto file = object::IRObjectFile::create(buffer, context);
+    if (!file) {
+      consumeError(file.takeError());
       return true;
     }
-    for (auto &global : (*module)->globals()) {
-      auto section = global.getSection();
-      auto *data = global.hasInitializer() ? dyn_cast<ConstantDataArray>(global.getInitializer())
-                                           : nullptr;
-      if (!data)
-        continue;
-      if (section.contains(sectionName(triple, Section::Requests)))
-        addRequests(data->getRawDataValues());
-      else if (section.contains(sectionName(triple, Section::Bodies)) &&
-               !addBundles(data->getRawDataValues(), buffer.getBufferIdentifier(), direct))
-        return false;
-    }
+    symbols(**file, lazy);
+    for (auto &module : (*file)->modules())
+      for (auto &global : module.globals()) {
+        auto section = global.getSection();
+        auto *data = global.hasInitializer() ? dyn_cast<ConstantDataArray>(global.getInitializer())
+                                             : nullptr;
+        if (!data)
+          continue;
+        if (section.contains(sectionName(triple, Section::Requests)))
+          addRequests(data->getRawDataValues());
+        else if (section.contains(sectionName(triple, Section::Bodies)) &&
+                 !addBundles(data->getRawDataValues(), buffer.getBufferIdentifier(), direct))
+          return false;
+      }
+    if (!lazy)
+      activate(members.size() - 1);
     return true;
   }
 
-  bool addObject(const object::ObjectFile &object, StringRef origin, bool direct) {
+  bool addObject(const object::ObjectFile &object, StringRef origin, bool direct, bool lazy) {
+    symbols(object, lazy);
     for (auto &section : object.sections()) {
       auto name = section.getName();
       if (!name) {
@@ -188,10 +267,12 @@ class Link {
       else if (!addBundles(*data, origin, direct && bodies))
         return false;
     }
+    if (!lazy)
+      activate(members.size() - 1);
     return true;
   }
 
-  bool addInput(MemoryBufferRef buffer, bool direct) {
+  bool addInput(MemoryBufferRef buffer, bool direct, bool lazy = false) {
     auto ignore = [](Error error) {
       // The linker reports what it cannot read.
       consumeError(std::move(error));
@@ -199,7 +280,7 @@ class Link {
     };
     switch (identify_magic(buffer.getBuffer())) {
     case file_magic::bitcode:
-      return addBitcode(buffer, direct);
+      return addBitcode(buffer, direct, lazy);
     case file_magic::archive: {
       auto archive = object::Archive::create(buffer);
       if (!archive)
@@ -209,7 +290,7 @@ class Link {
         auto member = child.getMemoryBufferRef();
         if (!member)
           return ignore(joinErrors(member.takeError(), std::move(error)));
-        if (!addInput(*member, false)) {
+        if (!addInput(*member, false, !force && !forced.contains(buffer.getBufferIdentifier().str()))) {
           consumeError(std::move(error));
           return false;
         }
@@ -222,7 +303,7 @@ class Link {
         return ignore(universal.takeError());
       auto arch = triple.getArchName();
       if (auto object = (*universal)->getMachOObjectForArch(arch))
-        return addObject(**object, buffer.getBufferIdentifier(), direct);
+        return addObject(**object, buffer.getBufferIdentifier(), direct, lazy);
       else
         consumeError(object.takeError());
       if (auto archive = (*universal)->getArchiveForArch(arch))
@@ -235,7 +316,7 @@ class Link {
     case file_magic::macho_object:
     case file_magic::macho_dynamically_linked_shared_lib: {
       auto object = object::ObjectFile::createObjectFile(buffer);
-      return object ? addObject(**object, buffer.getBufferIdentifier(), direct)
+      return object ? addObject(**object, buffer.getBufferIdentifier(), direct, lazy)
                     : ignore(object.takeError());
     }
     default:
@@ -247,17 +328,39 @@ class Link {
     auto buffer = MemoryBuffer::getFile(file, false, false);
     if (!buffer)
       return true;
-    buffers.push_back(std::move(*buffer));
-    return addInput(buffers.back()->getMemBufferRef(), direct);
+    return addInput((*buffer)->getMemBufferRef(), direct);
   }
 
   bool readInputs() {
     std::vector<std::string> directories, libraries;
     auto &args = command.getArguments();
+    // With forced loading the native linker can activate an otherwise unused member.
+    force = llvm::any_of(args, [](StringRef arg) {
+      return arg == "-all_load" || arg == "-ObjC";
+    });
+    bool whole = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+      StringRef arg = args[i];
+      if (arg == "--whole-archive")
+        whole = true;
+      else if (arg == "--no-whole-archive")
+        whole = false;
+      else if (arg == "-force_load" && i + 1 < args.size())
+        forced.insert(args[++i]);
+      else if (whole)
+        forced.insert(arg.str());
+    }
+    if (!llvm::is_contained(args, StringRef("-shared")) &&
+        !llvm::is_contained(args, StringRef("-dylib")))
+      roots.push_back(triple.isOSDarwin() ? "_main" : "main");
     std::set<std::string> seen;
     for (size_t i = 0; i < args.size(); ++i) {
       StringRef arg = args[i];
-      if (arg == "-o" || arg == "-lto_library" || arg == "-object_path_lto") {
+      if ((arg == "-u" || arg == "-e" || arg == "--undefined") && i + 1 < args.size()) {
+        roots.push_back(args[++i]);
+      } else if (arg.consume_front("--undefined=") || arg.consume_front("--entry=")) {
+        roots.push_back(arg.str());
+      } else if (arg == "-o" || arg == "-lto_library" || arg == "-object_path_lto") {
         ++i;
       } else if (arg.starts_with("-L")) {
         directories.push_back(arg.drop_front(2).str());
@@ -273,8 +376,11 @@ class Link {
         for (StringRef suffix : {".a", ".so", ".dylib"}) {
           SmallString<256> file(directory);
           path::append(file, "lib" + library + suffix);
-          if (fs::is_regular_file(file) && seen.insert(file.str().str()).second &&
-              !addFile(file, false))
+          if (!fs::is_regular_file(file) || !seen.insert(file.str().str()).second)
+            continue;
+          if (forced.contains("-l" + library))
+            forced.insert(file.str().str());
+          if (!addFile(file, false))
             return false;
         }
     return true;
@@ -301,71 +407,70 @@ class Link {
     return !error || complain(file + ": " + error.message());
   }
 
-  bool compile(std::vector<Request> &missing) {
+  bool compile(ArrayRef<Request *> missing) {
     std::map<Found *, std::vector<Request *>> byModule;
-    for (auto &request : missing)
-      byModule[generics.at(request.generic)].push_back(&request);
-    // Another link may be reading the same files: pruning removes them, not this one.
-    std::vector<std::string> files;
-    for (auto &[module, requests] : byModule) {
-      // Linking a library must not run code that its options name.
-      llvm::erase_if(module->bundle.options, [](StringRef option) {
-        return option.starts_with("-fplugin") || option.starts_with("-fpass-plugin");
-      });
-      auto text = entry(module->key, ".i");
-      if (!writeFile(text, module->bundle.text))
+    for (auto *request : missing)
+      byModule[generics.at(request->generic)].push_back(request);
+    std::vector<Found *> modules;
+    for (auto &[module, requests] : byModule)
+      modules.push_back(module);
+    if (modules.size() == 1)
+      return generate(modules.front(), byModule.at(modules.front()));
+    std::atomic<bool> failed = false;
+    parallelForEach(modules, [&](Found *module) {
+      if (!generate(module, byModule.at(module)))
+        failed = true;
+    });
+    return !failed;
+  }
+
+  bool generate(Found *module, ArrayRef<Request *> requests) {
+    auto &active = module->active;
+    auto &bundle = module->bundle;
+    if (!bundle.expand())
+      return complain(module->origin + ": unreadable generic bodies");
+    auto next = std::make_unique<InstanceModule>();
+    auto &session = next->session;
+    session.unit = bundle.unit;
+    session.results = module->results;
+    for (StringRef option : bundle.options) {
+      // A linked library cannot load plugins into this process.
+      if (!option.starts_with("-fplugin") && !option.starts_with("-fpass-plugin"))
+        session.options.push_back(option.str());
+    }
+    llvm::append_range(session.options, options);
+    auto key = stamp + "\n" + llvm::join(session.options, "\n");
+    for (auto *request : requests)
+      if (!active || !active->contains(*request))
+        session.requests.push_back(*request);
+      else if (!active->emit(*request, cache, key))
         return false;
-      constexpr size_t limit = 64;
-      for (size_t first = 0; first < requests.size(); first += limit) {
-        Batch batch{module->bundle.unit, text, module->results, module->bundle.options, {}};
-        llvm::append_range(batch.options, options);
-        for (auto *request : ArrayRef(requests).drop_front(first).take_front(limit))
-          batch.requests.push_back(*request);
-        auto content = batch.write();
-        files.push_back(entry(digest(content), ".batch"));
-        if (!writeFile(files.back(), content))
-          return false;
-      }
-    }
-    auto self = programPath();
-    size_t next = 0, running = 0, workers = hardware_concurrency().compute_thread_count();
-    std::vector<sys::ProcessInfo> children(files.size());
-    bool ok = true;
-    auto finish = [&](size_t i) {
-      std::string message;
-      auto result = sys::Wait(children[i], std::nullopt, &message);
-      ok &= result.ReturnCode == 0;
-      if (!message.empty())
-        complain(message);
-      --running;
-    };
-    for (size_t oldest = 0; oldest < files.size(); ++oldest) {
-      while (next < files.size() && running < workers) {
-        std::string message;
-        bool failed = false;
-        children[next] = sys::ExecuteNoWait(self, {self, "generate", files[next]}, std::nullopt,
-                                            {}, 0, &message, &failed);
-        if (failed)
-          return complain(message);
-        ++next;
-        ++running;
-      }
-      finish(oldest);
-    }
-    return ok;
+    if (session.requests.empty())
+      return true;
+    if (!prepare(*next, bundle.text))
+      return false;
+    active = std::move(next);
+    for (auto *request : requests)
+      if (request->output.ends_with(".ref") && !active->emit(*request, cache, key))
+        return false;
+    return true;
   }
 
   // Every specialization of the unit needs the same factory bindings, even
   // when its code is generated in a later batch or read from the cache.
   bool bindResults() {
     for (auto &request : queue) {
-      if (!request.generic.starts_with("@"))
-        continue;
       auto owner = generics.find(request.generic);
-      if (owner == generics.end())
-        return complain("missing consumer for " + request.generic);
+      if (owner == generics.end()) {
+        if (request.generic.starts_with("@"))
+          return complain("missing consumer for " + request.generic);
+        continue;
+      }
+      auto found = resultKeys.find(owner->second->bundle.unit);
+      if (found == resultKeys.end() || !owner->second->results.empty())
+        continue;
       SmallVector<StringRef> keys;
-      StringRef(request.shapes).split(keys, ';');
+      StringRef(found->second).split(keys, ';');
       std::vector<std::string> bindings;
       for (auto key : keys) {
         // > forwards to a factory, ? supplies its arguments and $ selects one.
@@ -406,8 +511,11 @@ class Link {
     for (auto &option : options)
       common += "\n" + option;
     while (!queue.empty()) {
-      std::vector<Request> missing;
+      if (!bindResults())
+        return false;
+      std::vector<Request *> missing;
       std::vector<Asked> current;
+      current.reserve(queue.size());
       for (auto &request : std::exchange(queue, {})) {
         auto owner = generics.find(request.generic);
         // The linker names it if something really calls it.
@@ -420,10 +528,19 @@ class Link {
         request.output =
             entry(digest(common + "\n" + owner->second->key + "\n" + owner->second->results + "\n" +
                          request.generic + " " + request.shapes),
-                  ".o");
+                  ".ref");
+        auto ref = MemoryBuffer::getFile(request.output);
+        if (ref && (*ref)->getBufferSize() == 32 &&
+            llvm::all_of((*ref)->getBuffer(), llvm::isHexDigit)) {
+          auto path = entry((*ref)->getBuffer(), ".o");
+          if (fs::exists(path)) {
+            request.output = path;
+            current.push_back(request);
+            continue;
+          }
+        }
         current.push_back(request);
-        if (!fs::exists(request.output))
-          missing.push_back(request);
+        missing.push_back(&current.back());
       }
       if (!missing.empty() && !compile(missing))
         return false;
@@ -433,6 +550,7 @@ class Link {
         origins.push_back(request.generic);
         if (!addFile(request.output, false))
           return false;
+        resolve();
       }
     }
     return true;
@@ -506,8 +624,8 @@ class Link {
   }
 
 public:
-  Link(driver::Compilation &compilation, driver::Command &command)
-      : compilation(compilation), command(command),
+  Link(driver::Compilation &compilation, driver::Command &command, Prepare prepare)
+      : compilation(compilation), command(command), prepare(prepare),
         triple(compilation.getDefaultToolChain().getTriple()),
         options(render(compilation.getArgs(), generatesCode)) {}
 
@@ -516,6 +634,7 @@ public:
     auto has = [&](StringRef name) { return llvm::is_contained(args, name); };
     if (!readInputs())
       return false;
+    resolve();
     // The final link takes care of a relocatable object that keeps its sections.
     if (has("-r"))
       return !triple.isOSDarwin() || (queue.empty() && generics.empty()) ||
@@ -523,7 +642,7 @@ public:
     bool library = has("-dylib") || has("-shared");
     if (queue.empty() && (exported.empty() || !library))
       return true;
-    if (!bindResults() || !openCache() || !generateAll())
+    if (!openCache() || !generateAll())
       return false;
     auto keep = [&](const std::string &text) { return compilation.getArgs().MakeArgString(text); };
     if (library && !exported.empty()) {
@@ -552,8 +671,6 @@ public:
       }
     }
     command.replaceArguments(args);
-    if (auto pruned = pruneCache(cache, CachePruningPolicy()); !pruned)
-      consumeError(pruned.takeError());
     return true;
   }
 };
@@ -569,37 +686,7 @@ std::vector<std::string> moduleOptions(const llvm::opt::ArgList &args) {
   });
 }
 
-bool addInstances(driver::Compilation &compilation, driver::Command &link) {
-  return Link(compilation, link).run();
-}
-
-std::string Batch::write() const {
-  std::string out =
-      unit + "\n" + text + "\n" + results + "\n" + std::to_string(options.size()) + "\n";
-  for (auto &option : options)
-    out += option + "\n";
-  for (auto &request : requests)
-    out += request.generic + "\n" + request.shapes + "\n" + request.output + "\n";
-  return out;
-}
-
-bool Batch::read(StringRef file, Batch &batch) {
-  auto buffer = MemoryBuffer::getFile(file, true);
-  if (!buffer)
-    return false;
-  SmallVector<StringRef> lines;
-  (*buffer)->getBuffer().rtrim('\n').split(lines, '\n');
-  size_t count;
-  if (lines.size() < 4 || lines[3].getAsInteger(10, count) || count > lines.size() - 4 ||
-      (lines.size() - 4 - count) % 3)
-    return false;
-  batch.unit = lines[0];
-  batch.text = lines[1];
-  batch.results = lines[2];
-  for (auto line : ArrayRef(lines).slice(4, count))
-    batch.options.push_back(line.str());
-  for (size_t i = 4 + count; i < lines.size(); i += 3)
-    batch.requests.push_back({lines[i].str(), lines[i + 1].str(), lines[i + 2].str()});
-  return true;
+bool addInstances(driver::Compilation &compilation, driver::Command &link, Prepare prepare) {
+  return Link(compilation, link, prepare).run();
 }
 } // namespace celta

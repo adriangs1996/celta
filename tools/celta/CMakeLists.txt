@@ -1,7 +1,17 @@
 add_executable(celta-compiler lsp.cpp analysis.cpp process.cpp project.cpp database.cpp format/format.cpp
     "${PROJECT_SOURCE_DIR}/compiler/driver/compiler.cpp"
-    "${PROJECT_SOURCE_DIR}/compiler/driver/link.cpp")
+    "${PROJECT_SOURCE_DIR}/compiler/driver/link.cpp"
+    "${PROJECT_SOURCE_DIR}/compiler/driver/program.cpp")
 target_link_libraries(celta-compiler PRIVATE celta-frontend LLVMSupportLSP)
+find_package(LLD CONFIG QUIET PATHS "${celta_llvm_root}/lib/cmake/lld" NO_DEFAULT_PATH)
+if(LLD_FOUND)
+    target_compile_definitions(celta-compiler PRIVATE CELTA_WITH_LLD)
+    if(APPLE)
+        target_link_libraries(celta-compiler PRIVATE lldMachO)
+    else()
+        target_link_libraries(celta-compiler PRIVATE lldELF)
+    endif()
+endif()
 if(APPLE)
     target_link_options(celta-compiler PRIVATE "-fuse-ld=${celta_llvm_root}/bin/ld64.lld"
         "-Wl,-dead_strip,$<IF:$<CONFIG:Debug>,--lto-O0,--lto-O2>,$<IF:$<CONFIG:Debug>,--lto-CGO0,--lto-CGO2>,$<IF:$<CONFIG:Debug>,--icf=none,--icf=safe>,-cache_path_lto,${CMAKE_CURRENT_BINARY_DIR}/cache")
@@ -143,6 +153,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     celta_test(H-03 separate)
     celta_test(H-04 separate-link)
     celta_test(H-05 results)
+    celta_test(H-06 program)
     set_tests_properties(celta.frontend.H-03 celta.frontend.H-04 PROPERTIES TIMEOUT 180)
     celta_test(I-01 client contracts/alias.c contracts/invalid.c contracts/invalid-interfaces.c)
     celta_test(M-01 client methods/nested.c methods/invalid.c methods/concrete.c methods/invalid-concrete.c methods/type.c methods/invalid-type.c methods/braces.c methods/invalid-braces.c)

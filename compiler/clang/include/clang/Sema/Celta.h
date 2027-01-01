@@ -5,6 +5,7 @@
 #include "clang/Sema/Sema.h"
 #include <functional>
 #include <llvm/ADT/MapVector.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/Support/SaveAndRestore.h>
 #include <map>
 #include <memory>
@@ -162,7 +163,8 @@ struct Unit {
   std::map<std::string, Result> results;
   llvm::DenseMap<TypeKey, Result *> resultTypes;
   llvm::DenseMap<const TagDecl *, unsigned> localTags;
-  llvm::DenseSet<FunctionDecl *> deferred;
+  // Their order is part of the IR and its cache key.
+  llvm::SmallSetVector<FunctionDecl *, 4> deferred;
   std::map<std::string, Generic> generics;
   llvm::DenseMap<FunctionDecl *, Generic *> separate;
   std::map<std::string, std::string> requests;

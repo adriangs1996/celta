@@ -157,8 +157,11 @@ opaco faltan el tamaño y la alineación.
    zstd y las opciones de compilación.
 2. **Compilar el consumidor.** Cada uso deja en el objeto una petición
    `(genérico, formas)` y una llamada al símbolo correspondiente.
-3. **Enlazar.** `celta cc` reúne las peticiones, compila las que faltan y repite hasta que
-   no aparezcan nuevas. Después invoca al enlazador.
+3. **Enlazar.** `celta cc` indexa los cuerpos, las formas y las peticiones disponibles.
+   Activa los objetos directos y sigue sus referencias externas tras optimizar. Al
+   necesitar un símbolo de una estática activa el miembro que lo aporta. Una versión
+   generada o recuperada de la caché puede introducir nuevas referencias. Repite
+   hasta agotar las peticiones y entrega las versiones al enlazador nativo.
 
 Reglas:
 
@@ -179,11 +182,15 @@ Reglas:
 - Se emiten los genéricos y los cuerpos que necesitan la forma de un retorno
   de interfaz. El resto de las funciones y variables privadas del módulo se
   toman de su objeto original, con visibilidad oculta.
-- Dentro de un módulo, los cuerpos que una versión necesita se integran en ella con `-O1`
-  o más. Entre módulos hace falta LTO.
-- Las versiones se guardan en una caché, en el directorio de caché del usuario o en
-  `CELTA_CACHE_DIR`. La clave incluye el texto, las opciones, las peticiones y el
-  ejecutable de `celta`. Varios enlaces pueden usarla a la vez.
+- Con `-O1` o más el optimizador puede integrar los cuerpos disponibles dentro de una
+  versión. Entre objetos independientes hace falta LTO.
+- La caché del usuario o `CELTA_CACHE_DIR` guarda una referencia por módulo, petición,
+  formas de retorno, opciones y versión del compilador. Si cambia el módulo, el
+  compilador extrae de nuevo el IR de la instancia con los cuerpos y constantes que
+  puede integrar. Si coinciden ese IR y las opciones de la misma versión de Celta,
+  reutiliza el objeto. Varios enlaces pueden usar la caché a la vez.
+- El enlace usa `-O3` por defecto. Un nivel explícito en el enlace determina la
+  optimización de las instancias.
 - Un genérico que se pide a sí mismo ocho veces en cadena con tipos distintos es un error.
 
 ### Retornos de interfaz
@@ -198,7 +205,9 @@ especializa al enlazar los cuerpos que necesitan la forma del resultado.
    de la cabecera. Si el cuerpo necesita la forma, deja una petición vinculada
    a la función que produce el valor, incluso si el consumidor carece de
    parámetros genéricos explícitos.
-3. Al enlazar, `celta cc` resuelve la petición y genera el cuerpo con el tamaño,
+3. El objeto anuncia también los símbolos de los cuerpos diferidos. Así se puede
+   encontrar al proveedor de una función aunque aún falte su código máquina.
+   Al enlazar, `celta cc` resuelve la petición y genera el cuerpo con el tamaño,
    la alineación y los símbolos de las operaciones. El resultado cruza la
    llamada por dirección, como los demás valores que dependen de un tipo
    genérico. El compilador proporciona el destino en el propio consumidor.
@@ -231,8 +240,8 @@ Son argumentos de diseño. Las pruebas de cada parte deben buscar contraejemplos
 3. **Equivalencia.** Sustituir `T` por sus bytes conserva el resultado. El cuerpo solo
    copia `T` o llama a sus operaciones, y no puede preguntar qué tipo es.
 4. **Estado único.** Ninguna versión emite otra copia del estado del módulo.
-5. **Coste.** Las llamadas son directas y no hay tablas. Sin LTO se pierde la integración
-   entre archivos.
+5. **Coste.** Las llamadas son directas y no hay tablas. LLVM puede integrar
+   llamadas entre fuentes de un mismo grupo. Entre objetos separados hace falta LTO.
 
 La 2 y la 3 dependen de las prohibiciones de la sección 5.
 

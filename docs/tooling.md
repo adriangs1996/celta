@@ -37,7 +37,9 @@ After installation you can open a fresh shell with the new `bin` on your
 `PATH` and [run the examples](../README.md). Celta looks for LLVM resources
 in `CELTA_LLVM_ROOT`, then in the installed bundle, then through `clang` on
 `PATH`. It checks the LLVM revision. The host supplies the target SDK and
-the assembler for `.s` and `.S` inputs. On macOS it also supplies the linker.
+the assembler for `.s` and `.S` inputs. When built with the LLD libraries,
+Celta can link executables in process. Other macOS builds use the system
+linker by default.
 
 ## CMake projects
 
@@ -74,9 +76,12 @@ cmake --build demo/build
 - With `-fsanitize=address` or `-fsanitize=thread` in the C flags, the package
   selects a matching build of `std`. These variants and `CELTA::testing`
   require an SDK built with `CELTA_BUILD_TESTING=ON`.
-- `celta init` also installs the [Celta skill](../skills/celta/SKILL.md) under
-  `.agents/skills/celta/` and links it from `.claude/skills/`. Review local
-  edits to the skill and `cmake/celta.cmake` before using `celta init --update`,
+- This repository and projects created with `celta init` share the
+  [Celta skill](../skills/celta/SKILL.md). The command copies the installed
+  version into `.agents/skills/celta/` and links it from `.claude/skills/`.
+  The [contributor instructions](../AGENTS.md) stay in this repository.
+  Run `celta init` to see which skill files or CMake helper differ from the
+  installed version. Review local edits before using `celta init --update`,
   which replaces those files.
 
 ## Compiler commands
@@ -100,6 +105,15 @@ Celta, and accept Clang options after the input. The driver finds
 `<std/…>` relative to the executable. For a single invocation, use
 `celta cc -fcelta examples/panel.c "$prefix/lib/libcelta_std.a" -o build/panel`.
 Link `-lcelta_testing` before `-lcelta_std` if you use the testing library.
+
+Celta defaults to `-O3`, including for generic specializations generated at
+link time. Explicit options take precedence, including those in response
+files. For debugging, pass `-O0 -g` at both compile time and link time.
+
+When you pass multiple C sources to `celta cc`, the driver can
+[compile them in parallel](../compiler/README.md#compilar-un-programa)
+and reuse objects from `CELTA_CACHE_DIR`. Each source keeps its own macros
+and private names. Use `-c` to produce separate object files for distribution.
 
 The [frontend](../compiler/README.md) compiles C and Celta for Darwin and
 Linux. `-fcelta` enables the extensions and defines `__CELTA__` in C23 mode.
@@ -244,8 +258,11 @@ sh tests/consumer/package.sh "$(mktemp -d)"
 
 The package check accepts `CELTA` as an absolute compiler path. It tests
 two relocated prefixes, source consumption, and a loadable module with
-[explicit exports](../tests/consumer/CMakeLists.txt). The frontend tests
-`T-03` and `V-03` cover project setup and the installed skill examples.
+[explicit exports](../tests/consumer/CMakeLists.txt). The frontend test
+[`T-03`](../tests/celta/project.sh) checks project creation and updates.
+[`V-03`](../tests/celta/handoff.sh) checks formatting, builds the skill
+examples with the relocated SDK, and runs them. The allocator testing
+example requires `CELTA_BUILD_TESTING=ON`.
 
 ## Docker
 

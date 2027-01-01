@@ -1,4 +1,5 @@
 #include "bundle.h"
+#include "cache.h"
 #include "consumers.h"
 #include "clang/Sema/Celta.h"
 #include "clang/AST/GlobalDecl.h"
@@ -9,11 +10,13 @@
 #include "clang/Frontend/Utils.h"
 #include "clang/Lex/PreprocessorOptions.h"
 #include "clang/Sema/SemaConsumer.h"
+#include "llvm/ADT/EquivalenceClasses.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
+#include "llvm/IR/Mangler.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FileSystem.h"
-#include "llvm/Support/Process.h"
 #include "llvm/Support/xxhash.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
@@ -141,11 +144,6 @@ class Separate final : public SemaConsumer {
   Session &session;
   FrontendAction &main;
   Sema *sema = nullptr;
-  std::string bundle;
-  std::string results;
-  // Outlives the AST, which the optimizer runs after.
-  std::map<std::string, std::string> requests;
-
   bool generating() const { return !session.requests.empty(); }
 
   void share(Unit &U, CodeGenerator &code) {
@@ -174,27 +172,10 @@ class Separate final : public SemaConsumer {
         session.known.push_back(code.GetAddrOfGlobal(decl, false));
   }
 
-  void finish(llvm::Module &M) {
-    for (auto &[handle, name] : session.shared)
-      if (auto *value = cast_or_null<llvm::GlobalValue>(handle)) {
-        value->setLinkage(llvm::GlobalValue::ExternalLinkage);
-        value->setVisibility(llvm::GlobalValue::HiddenVisibility);
-        value->setDSOLocal(true);
-        value->setName(name);
-      }
-    for (auto &handle : session.deferred)
-      if (auto *fn = dyn_cast_or_null<llvm::Function>(handle))
-        fn->deleteBody();
-    if (auto text = results + requestLines(M, requests, results); !text.empty())
-      embed(M, Section::Requests, text);
-    if (!bundle.empty())
-      embed(M, Section::Bodies, bundle);
-  }
-
 public:
   Separate(CompilerInstance &compiler, Session &session, FrontendAction &main)
       : compiler(compiler), session(session), main(main) {
-    if (!generating())
+    if (!generating() && !compiler.getCodeGenOpts().DisableLLVMPasses)
       compiler.getCodeGenOpts().PassBuilderCallbacks.push_back(
           [this](llvm::PassBuilder &builder) {
             builder.registerPipelineStartEPCallback(
@@ -207,7 +188,7 @@ public:
     Separate *owner;
     explicit Finish(Separate *owner) : owner(owner) {}
     llvm::PreservedAnalyses run(llvm::Module &M, llvm::ModuleAnalysisManager &) {
-      owner->finish(M);
+      owner->session.finish(M);
       return llvm::PreservedAnalyses::none();
     }
     static bool isRequired() { return true; }
@@ -245,6 +226,7 @@ public:
     if (!code)
       return;
     Bundle own{U.id, session.options, {}, {}};
+    auto &results = session.resultInfo;
     if (!U.results.empty()) {
       std::vector<std::string> keys;
       for (auto &[key, result] : U.results) {
@@ -265,18 +247,16 @@ public:
       }
     }
     share(U, *code);
-    requests = U.requests;
-    if (generating()) {
-      session.generated = U.requests;
+    session.generated = U.requests;
+    if (generating())
       return;
-    }
     for (auto &[name, generic] : U.generics)
       if (generic.definition)
         own.generics.push_back(name);
     if (own.generics.empty())
       return;
     own.text = preprocess(compiler);
-    bundle = own.pack();
+    session.bundle = own.pack();
   }
 };
 
@@ -352,6 +332,16 @@ void isolate(llvm::Module &M, Session &session, bool inlining) {
   }
 }
 
+void stripDeclarations(llvm::Module &ir) {
+  using namespace llvm;
+  for (auto &F : make_early_inc_range(ir))
+    if (F.isDeclaration() && F.use_empty())
+      F.eraseFromParent();
+  for (auto &global : make_early_inc_range(ir.globals()))
+    if (global.isDeclaration() && global.use_empty())
+      global.eraseFromParent();
+}
+
 // Keep one instance and what it reaches. Its siblings only help to inline.
 std::unique_ptr<llvm::Module> extract(llvm::Module &M, StringRef symbol, bool inlining,
                                       Session &session) {
@@ -403,13 +393,41 @@ std::unique_ptr<llvm::Module> extract(llvm::Module &M, StringRef symbol, bool in
   for (auto &F : *copy)
     if (isInstance(F) && !F.isDeclaration() && (!root || F.getName() != root->getName()))
       F.setLinkage(GlobalValue::AvailableExternallyLinkage);
-  for (auto &F : make_early_inc_range(*copy))
-    if (F.isDeclaration() && F.use_empty())
-      F.eraseFromParent();
-  for (auto &global : make_early_inc_range(copy->globals()))
-    if (global.isDeclaration() && global.use_empty())
-      global.eraseFromParent();
+  stripDeclarations(*copy);
   return copy;
+}
+
+std::string irKey(llvm::Module &ir, StringRef options) {
+  SmallString<0> data(options);
+  llvm::raw_svector_ostream stream(data);
+  llvm::WriteBitcodeToFile(ir, stream);
+  return digest(data);
+}
+
+// An instance reference points to the object shared by identical IR.
+bool emitCached(CompilerInstance &compiler, llvm::Module &ir, StringRef directory, StringRef key,
+                std::string &output, bool bitcode = false, StringRef reference = {}) {
+  auto file = (directory + "/llvmcache-" + key + (reference.empty() ? ".obj" : ".o")).str();
+  auto store = [](StringRef path, StringRef content) {
+    if (auto error = replaceFile(path, content)) {
+      llvm::errs() << "celta: " << path << ": " << error.message() << "\n";
+      return false;
+    }
+    return true;
+  };
+  if (!llvm::sys::fs::exists(file)) {
+    SmallString<0> object;
+    emitBackendOutput(compiler, compiler.getCodeGenOpts(), ir.getDataLayoutStr(), &ir,
+                      bitcode ? Backend_EmitBC : Backend_EmitObj,
+                      compiler.getVirtualFileSystemPtr(),
+                      std::make_unique<llvm::raw_svector_ostream>(object));
+    if (compiler.getDiagnostics().hasErrorOccurred() || !store(file, object))
+      return false;
+  }
+  if (!reference.empty() && !store(reference, key))
+    return false;
+  output = std::move(file);
+  return true;
 }
 } // namespace
 
@@ -418,52 +436,144 @@ std::unique_ptr<ASTConsumer> separateBodies(CompilerInstance &compiler, Session 
   return std::make_unique<Separate>(compiler, session, main);
 }
 
-bool generateInstances(CompilerInstance &compiler, Session &session) {
-  auto wanted = compiler.getFrontendOpts().ProgramAction;
-  compiler.getFrontendOpts().ProgramAction = frontend::EmitLLVMOnly;
+void Session::finish(llvm::Module &M) {
+  for (auto &[handle, name] : shared)
+    if (auto *value = cast_or_null<llvm::GlobalValue>(handle)) {
+      value->setLinkage(llvm::GlobalValue::ExternalLinkage);
+      value->setVisibility(llvm::GlobalValue::HiddenVisibility);
+      value->setDSOLocal(true);
+      value->setName(name);
+    }
+  std::string symbols;
+  for (auto &handle : deferred)
+    if (auto *fn = dyn_cast_or_null<llvm::Function>(handle)) {
+      // Deferred definitions are absent from the archive's native symbol index.
+      SmallString<128> symbol;
+      llvm::Mangler::getNameWithPrefix(symbol, fn->getName(), M.getDataLayout());
+      symbols += "!" + symbol.str().str() + "\n";
+      fn->deleteBody();
+    }
+  if (auto text = symbols + resultInfo + requestLines(M, generated, resultInfo); !text.empty())
+    embed(M, Section::Requests, text);
+  if (!bundle.empty())
+    embed(M, Section::Bodies, bundle);
+}
+
+bool InstanceModule::prepare() {
+  bitcode = compiler->getFrontendOpts().ProgramAction == frontend::EmitBC;
+  compiler->getFrontendOpts().ProgramAction = frontend::EmitLLVMOnly;
   auto main = std::make_unique<EmitLLVMOnlyAction>();
   auto &code = *main;
   auto action = withDialect(std::move(main), &session);
-  auto &options = compiler.getCodeGenOpts();
+  auto &options = compiler->getCodeGenOpts();
   // Inlining before isolate would copy the module's state into the instances.
   bool disabled = options.DisableLLVMPasses;
   options.DisableLLVMPasses = true;
-  bool parsed = compiler.ExecuteAction(*action);
+  bool parsed = compiler->ExecuteAction(*action);
   options.DisableLLVMPasses = disabled;
   if (!parsed)
     return false;
-  auto M = code.takeModule();
-  if (!M)
+  context.reset(code.takeLLVMContext());
+  ir = code.takeModule();
+  if (!ir)
     return false;
   // A copy to inline would bring a second set of counters.
-  bool inlining = options.OptimizationLevel > 0 && !options.hasProfileClangInstr() &&
-                  !options.hasProfileIRInstr();
-  isolate(*M, session, inlining);
-  for (auto &request : session.requests) {
-    auto part =
-        extract(*M, request.generic.starts_with("@") ? "" : request.symbol(), inlining, session);
-    if (!part) {
-      llvm::errs() << "celta: no code for " << request.symbol() << "\n";
-      return false;
-    }
-    if (auto text = requestLines(*part, session.generated); !text.empty())
-      embed(*part, Section::Requests, text);
-    auto temporary = request.output + ".tmp" + std::to_string(llvm::sys::Process::getProcessId());
-    std::error_code error;
-    auto out = std::make_unique<llvm::raw_fd_ostream>(temporary, error);
-    if (error) {
-      llvm::errs() << "celta: " << temporary << ": " << error.message() << "\n";
-      return false;
-    }
-    emitBackendOutput(compiler, options, compiler.getTarget().getDataLayoutString(), part.get(),
-                      wanted == frontend::EmitBC ? Backend_EmitBC : Backend_EmitObj,
-                      compiler.getVirtualFileSystemPtr(), std::move(out));
-    if (compiler.getDiagnostics().hasErrorOccurred() ||
-        (error = llvm::sys::fs::rename(temporary, request.output))) {
-      llvm::sys::fs::remove(temporary);
-      return false;
+  inlining = options.OptimizationLevel > 0 && !options.hasProfileClangInstr() &&
+             !options.hasProfileIRInstr();
+  isolate(*ir, session, inlining);
+  return true;
+}
+
+bool InstanceModule::contains(const Request &request) const {
+  if (request.generic.starts_with("@"))
+    return !session.deferred.empty();
+  auto *fn = ir->getFunction(label(*ir, request.symbol()));
+  return fn && !fn->isDeclaration();
+}
+
+bool InstanceModule::emit(Request &request, StringRef cache, StringRef options) {
+  auto part = extract(*ir, request.generic.starts_with("@") ? "" : request.symbol(),
+                      inlining, session);
+  if (!part) {
+    llvm::errs() << "celta: no code for " << request.symbol() << "\n";
+    return false;
+  }
+  if (auto text = requestLines(*part, session.generated); !text.empty())
+    embed(*part, Section::Requests, text);
+
+  // The extracted IR includes constants, private helpers and every inlining candidate.
+  auto reference = std::move(request.output);
+  return emitCached(*compiler, *part, cache, irKey(*part, options), request.output, bitcode,
+                    reference);
+}
+
+// Keep every caller, callee and shared constant in one optimization unit.
+// Independent functions can then reuse native code even after an edit in the same file.
+bool emitParts(CompilerInstance &compiler, llvm::Module &ir, StringRef directory,
+               StringRef options, std::vector<std::string> &outputs) {
+  using namespace llvm;
+  auto whole = [&] {
+    return emitCached(compiler, ir, directory, irKey(ir, options), outputs.emplace_back());
+  };
+  if (ir.hasModuleInlineAsm() || !ir.alias_empty() || !ir.ifunc_empty())
+    return whole();
+  EquivalenceClasses<const GlobalValue *> components;
+  for (auto &def : ir.global_objects()) {
+    if (def.isDeclaration())
+      continue;
+    bool embedded = def.getName() == "llvm.compiler.used" ||
+                    def.getName().starts_with("celta.embedded");
+    if (def.hasComdat() || (!embedded && (def.hasAppendingLinkage() || def.hasSection())))
+      return whole();
+    components.insert(&def);
+    SmallVector<const User *> work(def.user_begin(), def.user_end());
+    SmallPtrSet<const User *, 8> seen;
+    while (!work.empty()) {
+      auto *user = work.pop_back_val();
+      if (auto *inst = dyn_cast<Instruction>(user))
+        components.unionSets(&def, inst->getFunction());
+      else if (auto *global = dyn_cast<GlobalValue>(user))
+        components.unionSets(&def, global);
+      else if (isa<BlockAddress>(user))
+        return whole();
+      else if (seen.insert(user).second)
+        llvm::append_range(work, user->users());
     }
   }
+  if (components.getNumClasses() < 2)
+    return whole();
+  // Bound the number of LLVM pipelines for files with many small entry points.
+  constexpr unsigned maxParts = 4;
+  DenseMap<const GlobalValue *, unsigned> parts;
+  unsigned count = 0;
+  for (auto &fn : ir) {
+    if (fn.isDeclaration())
+      continue;
+    for (auto &block : fn)
+      for (auto &inst : block)
+        if (auto *call = dyn_cast<CallBase>(&inst); call && call->isInlineAsm())
+          return whole();
+    auto *leader = components.getLeaderValue(&fn);
+    if (!parts.contains(leader)) {
+      parts[leader] = count % maxParts;
+      ++count;
+    }
+  }
+  if (count < 2)
+    return whole();
+  // Optimization can register new metadata kinds in the shared LLVMContext.
+  SmallVector<std::pair<std::string, std::unique_ptr<llvm::Module>>, maxParts> pending;
+  for (unsigned i = 0; i < std::min(count, maxParts); ++i) {
+    ValueToValueMapTy map;
+    auto part = CloneModule(ir, map, [&](const GlobalValue *value) {
+      return !value->isDeclaration() && parts.lookup(components.getLeaderValue(value)) == i;
+    });
+    stripDeclarations(*part);
+    pending.emplace_back(irKey(*part, options), std::move(part));
+  }
+  for (auto &[key, part] : pending)
+    if (!emitCached(compiler, *part, directory, key, outputs.emplace_back()))
+      return false;
   return true;
 }
 } // namespace celta

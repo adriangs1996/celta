@@ -50,18 +50,27 @@ bool Bundle::unpack(StringRef &data, Bundle &bundle) {
   size_t size, packed, zstd;
   if (!number(size) || !number(packed) || !number(zstd) || packed > data.size())
     return false;
-  auto content = data.take_front(packed);
+  bundle.payload = data.take_front(packed);
+  bundle.size = size;
+  bundle.compressed = zstd;
   data = data.drop_front(packed);
-  if (!zstd) {
-    bundle.text = content;
+  return true;
+}
+
+bool Bundle::expand() {
+  if (!text.empty())
+    return true;
+  if (!compressed) {
+    text = std::move(payload);
     return true;
   }
-  SmallVector<uint8_t> text;
-  if (auto error = compression::zstd::decompress(arrayRefFromStringRef(content), text, size)) {
+  SmallVector<uint8_t> raw;
+  if (auto error = compression::zstd::decompress(arrayRefFromStringRef(payload), raw, size)) {
     consumeError(std::move(error));
     return false;
   }
-  bundle.text = toStringRef(text);
+  text = toStringRef(raw);
+  payload.clear();
   return true;
 }
 
