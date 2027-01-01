@@ -18,6 +18,12 @@ struct Bundle {
   std::string pack() const;
   // Consumes one bundle. Several can follow each other in a section.
   static bool unpack(llvm::StringRef &data, Bundle &bundle);
+  bool expand();
+
+  // Section bytes from a bitcode reader die with its LLVM context.
+  std::string payload;
+  size_t size = 0;
+  bool compressed = false;
 };
 
 enum class Section { Requests, Bodies, Exported };

@@ -367,7 +367,7 @@ impl std::Writer for Connection;  // Connection puede ser opaco
 - `[[celta::internal]]` avisa cuando un archivo ajeno al módulo usa el campo.
 - `celta cc` genera al enlazar las versiones que el programa pide y las guarda en una
   caché. Los programas con genéricos separados, incluidos los que usan `std`, se enlazan
-  con `celta cc`. En compilaciones optimizadas usa `-flto=thin`.
+  con `celta cc`. Usa `-flto=thin` para integrar llamadas entre objetos independientes.
 
 [Interfaz en el `.h`, código en el `.c`](docs/interfaz-y-codigo.md) recoge las reglas
 completas, la traducción y el trato de las bibliotecas.
@@ -556,6 +556,10 @@ El [driver](compiler/driver/compiler.cpp) compila C y Celta en el mismo proceso
 con los recursos de la revisión de LLVM fijada. Admite destinos Darwin y Linux.
 Los compiladores externos entregan al enlace los objetos de C++ y Objective-C. `celta check`, `compile` y `emit-llvm` analizan una unidad en Celta.
 `celta cc` acepta varias entradas y activa las extensiones con `-fcelta`.
+El nivel por defecto es `-O3` y se puede elegir otro al compilar y al enlazar.
+En las [compilaciones de programa](compiler/README.md#compilar-un-programa),
+cada archivo conserva su ámbito y sus macros. Se optimizan grupos de fuentes
+y se generan las instancias que requieren los símbolos del enlace.
 CMake selecciona `celta;cc` antes de `project()`. Enlazar `CELTA::std`
 activa el dialecto en las fuentes C del objetivo. Antes de cada enlace,
 el [driver](compiler/driver/link.cpp) genera las [versiones](compiler/frontend/instances.cpp) pedidas.

@@ -1,5 +1,6 @@
 #include "cache.h"
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/Support/CachePruning.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/Process.h>
@@ -30,8 +31,11 @@ std::optional<std::string> cacheDirectory(std::string &error) {
   auto code = fs::create_directories(directory);
   if (!code)
     code = fs::make_absolute(directory);
-  if (!code)
+  if (!code) {
+    if (auto pruned = pruneCache(directory, CachePruningPolicy()); !pruned)
+      consumeError(pruned.takeError());
     return directory.str().str();
+  }
   error = (directory + ": " + code.message()).str();
   return std::nullopt;
 }
@@ -47,12 +51,13 @@ std::string compilerStamp() {
 }
 
 std::error_code replaceFile(StringRef file, StringRef content) {
-  auto temporary = (file + ".tmp" + Twine(sys::Process::getProcessId())).str();
+  SmallString<256> temporary;
+  int fd;
+  if (auto error = fs::createUniqueFile(file + ".tmp-%%%%%%", fd, temporary))
+    return error;
   std::error_code error;
   {
-    raw_fd_ostream out(temporary, error);
-    if (error)
-      return error;
+    raw_fd_ostream out(fd, true);
     out << content;
     out.close();
     error = out.error();

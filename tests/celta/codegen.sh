@@ -1,12 +1,26 @@
 #!/bin/sh
 set -eu
 celta=$1
-cc=$2
 src=$3
 lib=$CELTA_STD
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
+
+# Early pruning must retain startup and indirect calls before function passes.
+cat >roots.c <<'EOF'
+static int state;
+__attribute__((constructor)) static void start(void) { state = 42; }
+static int read_state(void) { return state; }
+int (*volatile callback)(void) = read_state;
+int main(void) { return callback() != 42; }
+EOF
+"$celta" cc -fcelta -c roots.c -Xclang -fdebug-pass-manager -o roots.o 2>passes
+awk '/Running pass: GlobalDCEPass/ { pruned = 1 }
+     /Running pass: SROAPass/ { seen = pruned; exit }
+     END { exit !seen }' passes
+"$celta" cc roots.o -o roots
+./roots
 
 cat >api.h <<'EOF'
 #ifndef CG_API_H

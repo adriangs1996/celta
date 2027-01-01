@@ -483,6 +483,14 @@ FunctionDecl *declareOperation(Sema &S, FunctionDecl *G, QualType Self,
   return spec;
 }
 
+FunctionDecl *Operation::prototype(Sema &S, QualType self, Id name) {
+  if (!external && isPublic())
+    external = declareOperation(S, pattern,
+                                self.getCanonicalType().getUnqualifiedType(),
+                                declared, name);
+  return external;
+}
+
 FunctionDecl *genericCallee(Sema &S, Expr *fn) {
   auto *Ref = dyn_cast<DeclRefExpr>(fn->IgnoreParenImpCasts());
   auto *Pattern = Ref ? dyn_cast<FunctionDecl>(Ref->getDecl()) : nullptr;
@@ -820,8 +828,8 @@ static FunctionDecl *selectOperation(Sema &S, FunctionDecl *method,
   auto &U = unit(S);
   if (U.deducedMethods.contains(method))
     return method;
-  if (auto *op = U.operation(T, id); op && op->external)
-    return op->external;
+  if (auto *op = U.operation(T, id); op && op->isPublic())
+    return op->prototype(S, T, id);
   SmallVector<QualType> args(family);
   args.emplace_back(T.getCanonicalType().getUnqualifiedType());
   return instantiate(S, method, args, loc, id);

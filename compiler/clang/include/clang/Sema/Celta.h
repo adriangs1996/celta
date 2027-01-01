@@ -5,6 +5,7 @@
 #include "clang/Sema/Sema.h"
 #include <functional>
 #include <llvm/ADT/MapVector.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/Support/SaveAndRestore.h>
 #include <map>
 #include <memory>
@@ -36,13 +37,15 @@ struct IncompleteImpl {
 };
 struct Operation {
   FunctionDecl *pattern = nullptr;
-  // A visible prototype makes the operation public. Calls go through it.
+  // A promised interface can defer its concrete prototype until first use.
   FunctionDecl *external = nullptr;
   const Interface *owner = nullptr;
   SourceLocation declared{};
   bool defined = false;
   // The symbol that identifies the operation in the shape of its type.
   std::string shape{};
+  bool isPublic() const { return external || (owner && !defined); }
+  FunctionDecl *prototype(Sema &S, QualType self, Id name);
 };
 std::string spaceSymbol(const DeclContext *context);
 struct Space {
@@ -162,7 +165,8 @@ struct Unit {
   std::map<std::string, Result> results;
   llvm::DenseMap<TypeKey, Result *> resultTypes;
   llvm::DenseMap<const TagDecl *, unsigned> localTags;
-  llvm::DenseSet<FunctionDecl *> deferred;
+  // Their order is part of the IR and its cache key.
+  llvm::SmallSetVector<FunctionDecl *, 4> deferred;
   std::map<std::string, Generic> generics;
   llvm::DenseMap<FunctionDecl *, Generic *> separate;
   std::map<std::string, std::string> requests;

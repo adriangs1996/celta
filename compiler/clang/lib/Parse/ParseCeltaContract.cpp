@@ -7,6 +7,20 @@
 
 using namespace clang;
 
+// Only Self* needs substitution. Check dependent layouts and attributes now,
+// even when no caller ever selects the method.
+static bool simpleReceiver(const FunctionDecl *fn) {
+  if (fn->hasAttrs() || fn->getReturnType()->isInstantiationDependentType())
+    return false;
+  for (auto [i, param] : llvm::enumerate(fn->parameters())) {
+    auto T = param->getType();
+    if (param->hasAttrs() || T->isVariablyModifiedType() ||
+        (i && T->isInstantiationDependentType()))
+      return false;
+  }
+  return true;
+}
+
 Parser::DeclGroupPtrTy Parser::ParseCeltaContract() {
   bool defining = Tok.getIdentifierInfo()->isStr("interface");
   auto start = ConsumeToken();
@@ -99,9 +113,9 @@ Parser::DeclGroupPtrTy Parser::ParseCeltaContract() {
       auto it = U.implements.find(celta::typeKey(Self));
       if (it != U.implements.end() && it->second.contains(&I)) {
         auto *first = U.operation(Self, I.methods.front().first);
-        promised = first && first->external && !first->defined;
+        promised = first && first->isPublic() && !first->defined;
         if (!promised || Tok.isNot(tok::l_brace))
-          if (!first || !first->external || Tok.isNot(tok::semi))
+          if (!first || !first->isPublic() || Tok.isNot(tok::semi))
             return fail("duplicate implementation");
       }
     }
@@ -116,11 +130,14 @@ Parser::DeclGroupPtrTy Parser::ParseCeltaContract() {
                                       "ambiguous operation on context"));
         return nullptr;
       }
-      auto *external =
-          celta::declareOperation(Actions, required, Self, start, name);
-      if (!external)
+      if (prior != ops.end())
+        continue;
+      celta::Operation op{required, nullptr, &I, start};
+      if ((!record || !record->getIdentifier() || U.references ||
+           !simpleReceiver(required)) &&
+          !op.prototype(Actions, Self, name))
         return nullptr;
-      ops.try_emplace(name, celta::Operation{required, external, &I, start});
+      ops.try_emplace(name, std::move(op));
     }
     U.implements[celta::typeKey(Self)].insert(&I);
     return nullptr;
@@ -234,9 +251,13 @@ Parser::DeclGroupPtrTy Parser::ParseCeltaContract() {
       }
     }
     if (field(name) || methods.contains(name) ||
-        (prior && (!prior->external || (Fn->hasBody() && prior->defined) ||
+        (prior && (!prior->isPublic() || (Fn->hasBody() && prior->defined) ||
                    prior->owner != (inherent ? nullptr : &I))))
       return fail("ambiguous operation on context");
+    if (prior && !prior->prototype(Actions, Self, name)) {
+      SkipUntil(tok::r_brace);
+      return nullptr;
+    }
     if (prior && !C.hasSameType(actual, prior->external->getType())) {
       auto *found = celta::declareOperation(Actions, Fn, Self, start, name);
       if (found)

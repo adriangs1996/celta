@@ -19,6 +19,8 @@ struct Session {
   // Not empty while generating instances for the linker.
   std::vector<Request> requests;
   std::map<std::string, std::string> generated;
+  std::string bundle, resultInfo;
+  void finish(llvm::Module &);
 
   // Private state and functions of the module that its generics use.
   std::vector<std::pair<llvm::WeakTrackingVH, std::string>> shared;
@@ -33,6 +35,19 @@ separateBodies(clang::CompilerInstance &, Session &, clang::FrontendAction &main
 std::unique_ptr<clang::FrontendAction>
 withDialect(std::unique_ptr<clang::FrontendAction> action,
             Session *session = nullptr);
-// Compile session.requests, each one to its own output.
-bool generateInstances(clang::CompilerInstance &, Session &);
+bool emitParts(clang::CompilerInstance &, llvm::Module &, llvm::StringRef directory,
+               llvm::StringRef options, std::vector<std::string> &outputs);
+
+// Later requests may already be available as local definitions for inlining.
+struct InstanceModule {
+  std::unique_ptr<clang::CompilerInstance> compiler;
+  std::unique_ptr<llvm::LLVMContext> context;
+  std::unique_ptr<llvm::Module> ir;
+  Session session;
+  bool bitcode = false, inlining = false;
+
+  bool prepare();
+  bool contains(const Request &) const;
+  bool emit(Request &, llvm::StringRef cache, llvm::StringRef options);
+};
 } // namespace celta

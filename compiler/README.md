@@ -42,6 +42,212 @@ sigue [la guía del compilador](../docs/tooling.md#compiler-commands).
    información en el objeto y [link.cpp](driver/link.cpp) prepara las instancias
    antes del enlace. Véase [Interfaz y código](../docs/interfaz-y-codigo.md).
 
+## Compilar un programa
+
+El [driver de programa](driver/program.cpp) reconoce una secuencia de entradas C
+con objetos temporales contiguos y un enlace de ejecutable. Cada entrada tiene su
+propio preprocesador, AST y análisis semántico. Se comparten los bytes de las
+cabeceras. El driver agrupa hasta tres fuentes contiguas. Cuando hay más
+fuentes que procesadores, deja las de más de 32 KiB en grupos propios y limita
+a ese tamaño los demás grupos. La cola da prioridad a los trabajos costosos
+según el tiempo de generación anterior o el tamaño de las fuentes en frío.
+El orden de enlace sigue siendo el de la orden original.
+
+Antes de `-O3` cada grupo resume sus llamadas y las funciones ocultas que
+define, incluidas las de `-fvisibility=hidden`. El driver sigue las llamadas
+desde `main` y las definiciones públicas y conserva
+las funciones cuya dirección se toma, los constructores y las referencias
+desde datos. Cada grupo pasa a LLVM en cuanto se comprueba que necesita
+todas sus definiciones. Para descartar una función oculta hay que conocer
+todos los resúmenes. Si hay ensamblador opaco, cuerpos separados, objetos
+externos o bibliotecas de usuario se conservan las definiciones ocultas.
+Esta decisión precede a la resolución de instancias del enlace.
+
+Dentro de cada grupo LLVM reúne el IR. Las funciones conectadas por llamadas,
+constantes o estado compartido se optimizan juntas, incluidos los ciclos
+recursivos. Celta reparte los componentes independientes entre un máximo de
+cuatro objetos para limitar el coste de arrancar LLVM. Con alias, secciones
+especiales o ensamblador se conserva el módulo completo. Las referencias
+entre grupos se resuelven al enlazar. Con `-flto=thin` se puede pedir
+optimización entre módulos en la vía de Clang.
+
+En `CELTA_CACHE_DIR` o en la caché del usuario, cada grupo registra la orden,
+el directorio, la versión del compilador, los archivos leídos y las búsquedas
+fallidas. Si coinciden, se reutiliza el resumen sin analizar las fuentes. Se
+comprueba el contenido aun cuando coincidan tamaño y fecha. Así se detecta
+también una cabecera que aparece antes en la ruta de búsqueda. Las entradas
+con avisos, `__DATE__` o `__TIME__` vuelven a pasar por el frontend.
+El conjunto de funciones descartadas también debe coincidir para reutilizar
+directamente los objetos. Si cambia un llamador en otro grupo, se vuelve a
+generar la definición que ahora necesita. Tras el análisis, cada parte con
+el mismo bitcode, opciones y compilador reutiliza su objeto, aunque haya
+cambiado otra función del mismo archivo.
+
+Los [genéricos separados](../docs/interfaz-y-codigo.md#7-traducción) se
+guardan individualmente. Dentro del proceso se conserva el IR de la última
+tanda de cada módulo para reutilizar las definiciones que ya están disponibles.
+
+Cuando el SDK de compilación ofrece el paquete CMake de LLD, el enlace simple
+se ejecuta en el proceso mediante LLD para Mach-O o ELF. Las órdenes que
+seleccionan otro enlazador, piden productos intermedios, debug, cobertura o
+tareas distintas, como ensamblado externo, conservan el recorrido de Clang.
+La compilación separada sigue pasando por la misma resolución de genéricos.
+
+### Entrenar el compilador
+
+Para generar un compilador optimizado para esta máquina, exporta
+`CELTA_LLVM_ROOT` con el SDK fijado y `TELAR` con el árbol C23. Desde la raíz
+ejecuta
+
+```sh
+sh tests/perf/pgo.sh build/pgo-local
+ctest --test-dir build/pgo-local/optimized --output-on-failure
+```
+
+El script usa los modos `GENERATE` y `USE` de `CELTA_PGO_MODE`, ThinLTO y el
+archivador del SDK. Entrena con la compilación de `std`, Telar y Lua y combina
+los contadores con `llvm-profdata`. Con bibliotecas LLVM en bitcode ThinLTO,
+el enlazador puede instrumentar también el backend. En la segunda compilación
+el frontend se compila a objetos nativos con PGO. Así ThinLTO optimiza las
+bibliotecas de LLVM sin mezclar el perfil original del SDK y el del frontend
+en un mismo módulo. El ejecutable de
+`optimized/bin/celta` está dirigido a la CPU local. La selección de CPU y
+ThinLTO se aplican al compilador anfitrión. Los programas conservan sus
+opciones de destino y `-O3` por defecto.
+
+## Compilar un proyecto
+
+En un directorio nuevo de CMake configurado con este Celta y el generador
+Ninja, `celta build [-jN] [--shared-native [--keep-thin=archivo.a]] [--pch=cabecera] directorio` construye el destino
+`all`. Usa un árbol de confianza, ya que el comando ejecuta las órdenes del
+proyecto. Requiere un Ninja con `-t compdb-targets -x` y `-t graph`. Ninja solo
+exporta las órdenes y las dependencias. El [planificador](driver/build.cpp)
+resuelve los alias, las dependencias de orden y las salidas secundarias.
+Da prioridad a los requisitos de los enlaces con más dependencias y empieza
+cada enlace en cuanto tiene sus entradas. Si falla una tarea deja de lanzar
+trabajos y espera a los que están en curso.
+
+El límite de trabajos simultáneos es `N` o el número de procesadores lógicos
+disponibles si es menor o se omite `-jN`. Las compilaciones directas de C y
+Celta se ejecutan en el proceso del compilador, cada una con su propio
+frontend. Las órdenes de enlace, de otros lenguajes y herramientas, y las
+que usan el índice o necesitan un intérprete conservan sus propios procesos.
+Se respeta el nivel de optimización y cada miembro de una biblioteca
+estática mantiene su objeto. La salida muestra los segundos transcurridos
+hasta cada enlace de Celta y hasta que termina el proyecto.
+
+Con `--pch` indica una cabecera de C ordinario que ya se incluye con
+`-include`. Si al menos cuatro fuentes independientes comparten las mismas
+opciones y el patrón de dependencias de CMake, Celta precompila esa cabecera
+una vez por configuración. Las cabeceras con declaraciones propias de Celta
+deben seguir incluyéndose como texto.
+
+Con `--shared-native`, Celta cuenta una vez cada enlace que depende de un
+objeto, directamente o a través de un archivo `.a`. Si al menos dos enlaces
+lo comparten, las órdenes directas con `-flto=thin` pueden producir código
+nativo una sola vez. Así se conserva `-O3` y se evita repetir el backend
+para cada ejecutable. El resto de los objetos conserva ThinLTO y su caché.
+La salida indica cuántos objetos pasaron a código nativo.
+
+Esta opción limita el *inlining* entre módulos. El recuento usa las aristas
+del grafo, incluidas las de orden, antes de saber qué miembros se extraerán.
+Úsala cuando los consumidores acepten objetos nativos y mide también el
+programa resultante. Omítela si el proyecto necesita bitcode, instrumentación
+de programa completo o el mismo alcance de ThinLTO en todos los enlaces.
+
+Para conservar ThinLTO en una biblioteca de uso intensivo, añade a
+`--shared-native` la opción `--keep-thin=modules/base/memory/libmemory.a`,
+por ejemplo. Indica la ruta de salida de Ninja relativa al directorio de
+compilación. Puedes repetirla para otras bibliotecas. El driver comprueba
+que cada salida exista en el grafo antes de compilar y conserva las opciones
+originales de sus objetos.
+
+Para compartir el análisis de una implementación entre consumidores, publica
+`impl I for Tipo;` en la cabecera y define el bloque una vez en una fuente
+de la biblioteca. Cuando solo depende de `Self` a través del puntero receptor,
+el compilador puede construir el prototipo concreto al llamarlo o al definirlo.
+Las firmas complejas, los atributos y el índice conservan la comprobación
+inmediata. El cuerpo se comprueba en su definición aunque ningún binario lo
+llame. Cada unidad mantiene su propio entorno de macros y tipos.
+
+Al generar código optimizado de Celta, el frontend ejecuta la eliminación
+de globales muertos de LLVM después de preparar las definiciones diferidas
+y antes de las pasadas por función. Así puede descartar grupos privados
+sin referencias desde el resto del módulo, incluidos ciclos internos.
+
+Esta ruta es para compilaciones limpias con grafo estático. Comprueba que las
+salidas principales sean nuevas y estén dentro del directorio de compilación.
+Rechaza grafos incompletos, incluidas reglas sin entradas que Ninja omite al
+exportar las órdenes. No reproduce los límites por grupo de Ninja ni mantiene
+sus registros incrementales. Usa `cmake --build` en un directorio separado para
+recompilar tras editar las fuentes.
+
+### Medir con Telar
+
+Para medir la compilación limpia de **todo Telar**, prepara el árbol C23 con
+sus dependencias externas y apunta `CELTA_PREFIX` al SDK que quieras probar.
+Usa dos directorios nuevos, el mismo preset Release y el mismo número de
+procesadores lógicos. Desde la raíz de Celta ejecuta
+
+```sh
+work=$(mktemp -d)
+export PATH="$TELAR/.toolchain/bin:$PATH"
+for mode in ninja celta; do
+  (cd "$TELAR" && CELTA_CACHE_DIR="$work/setup-$mode" cmake --preset release \
+    -B "$work/$mode" -DCELTA_PREFIX="$CELTA_PREFIX" -DTELAR_THIN_LTO=ON)
+done
+time env CELTA_CACHE_DIR="$work/ninja/celta-cache" ninja -C "$work/ninja" -j "$(getconf _NPROCESSORS_ONLN)"
+time env CELTA_CACHE_DIR="$work/celta/celta-cache" "$CELTA_PREFIX/bin/celta" build \
+  -j"$(getconf _NPROCESSORS_ONLN)" --pch="$TELAR/modules/banned.h" "$work/celta"
+```
+
+Ambas mediciones incluyen la compilación, el enlace con ThinLTO y el
+empaquetado. El tiempo de Celta incluye la importación del grafo y la
+precompilación de `modules/banned.h`. Para medir la contribución de la
+cabecera, repite la prueba en otro directorio nuevo sin `--pch`.
+Para medir la reutilización entre enlaces, mantén la cabecera y añade
+`--shared-native` en un tercer directorio. Usa la misma revisión de Telar
+en cada comparación y una caché vacía de ThinLTO por directorio.
+
+### Recibir órdenes por la entrada estándar
+
+`celta batch -j8` mantiene un proceso con hasta ocho compilaciones en paralelo.
+Recibe por la entrada estándar una orden `cc -c` por línea, con una fuente y
+una salida en disco, sea un objeto o una cabecera precompilada. Cada orden
+debe tener sus entradas disponibles y sus propias salidas, incluidos los
+archivos de dependencias. Al terminar escribe en la salida estándar el número
+de orden a partir de uno y el código de salida, separados por un espacio.
+Las líneas vacías y los comentarios no cuentan. El coordinador puede enviar
+otra orden en cuanto recibe un resultado. Diagnósticos y errores van por la
+salida de error. Con `celta batch` sin `-j` las órdenes se ejecutan en serie y
+pueden depender de las anteriores.
+
+### Medir componentes y Lua
+
+Con `TELAR` apuntando al árbol C23 con los módulos de memoria, texto y JSON,
+`CC` al Clang del SDK y `GCC` a GCC, ejecuta desde la raíz de Celta
+
+```sh
+CELTA="$PWD/build/celta/bin/celta" CELTA_STD="$PWD/build/celta/libcelta_std.a" \
+  python3 tests/perf/compile.py
+```
+
+Para incluir un compilador Celta anterior, indica su ruta en `PREVIOUS`.
+El script trabaja sobre copias temporales. Compara los compiladores de Celta
+con las pruebas de lectura de JSON, que requieren las extensiones del lenguaje.
+Los tres compiladores reciben el mismo programa auxiliar de Telar en C23
+(`fake_view_process.c`, un solo archivo) y las mismas fuentes de Lua.
+Usa `-O3` y la mediana de tres rondas. Cada ronda empieza con
+una caché de Celta vacía. Mide el tiempo de compilación y enlace, la ejecución
+del programa, la recompilación sin cambios y dos ediciones consecutivas,
+primero de una fuente y luego de una cabecera si la hay. La edición de la cabecera de
+Telar añade un typedef sin usos. La de Lua cambia la cadena de versión.
+
+Las filas sin Ninja pasan todas las entradas en una sola orden. Para Lua se
+miden además Clang y GCC con Ninja, un trabajo por CPU lógica y dependencias
+de cabeceras generadas con `-MMD`. En esas filas Ninja puede saltarse también el
+enlace si no ha cambiado nada.
+
 ## Qué conservamos de Clang
 
 El frontend deriva de
