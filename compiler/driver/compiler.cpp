@@ -184,6 +184,9 @@ static int runInvocation(const std::string &sdk,
     if (!invocation || diagnostics->hasErrorOccurred())
       return 1;
     auto &fopts = invocation->getFrontendOpts();
+    // Celta sends .s files to the system assembler, which may not accept LLVM's .prefalign.
+    if (fopts.ProgramAction == frontend::EmitAssembly && llvm::Triple(triple).isOSBinFormatELF())
+      invocation->getCodeGenOpts().DisableIntegratedAS = true;
     if (worker) {
       auto &deps = invocation->getDependencyOutputOpts();
       bool output = fopts.ProgramAction == frontend::EmitObj ||

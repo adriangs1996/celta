@@ -12,7 +12,8 @@ source="$3"
 unset CELTA_LLVM_ROOT SDKROOT || true
 test -e "$pkg/share/celta/llvm" || ln -s "$sdk" "$pkg/share/celta/llvm"
 export CELTA_PREFIX="$pkg"
-export PATH="$(dirname "$(command -v cmake)"):$(dirname "$(command -v "${CMAKE_MAKE_PROGRAM:-make}")"):/usr/bin:/bin"
+PATH="$(dirname "$(command -v cmake)"):$(dirname "$(command -v "${CMAKE_MAKE_PROGRAM:-make}")"):/usr/bin:/bin"
+export PATH
 unset CC CXX CMAKE_GENERATOR || true
 
 # Un proyecto nuevo compila sin tocar nada.
@@ -99,6 +100,7 @@ if ls "$pkg"/lib*/libcelta_std.thread.a >/dev/null 2>&1; then
         cmake --build $sanitizer --parallel 2 >/dev/null
         status=0
         ./$sanitizer/checked $sanitizer >log 2>&1 || status=$?
+        cat log
         test "$status" != 0
         case $sanitizer in
             address) grep -q 'heap-use-after-free' log ;;

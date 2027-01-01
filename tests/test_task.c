@@ -7,6 +7,7 @@
 #include <std/queue.h>
 #include <std/task.h>
 #include <std/threads.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
@@ -180,24 +181,17 @@ static void concurrent(std::Io* io) {
   close_pipes(&p);
 }
 
-static int slow(int ms) {
-  usleep((useconds_t)ms * 1000);
-  return ms;
-}
-
-static int slow_task(std::Io* io, int ms) {
-  return io.blocking(slow, ms);
-}
-
-static int ticks(std::Io* io, const bool* stop) {
-  int count = 0;
-
-  while (!*stop) {
-    assert(std::sleep(io, 1000000) == std::OK);
-    ++count;
+static int wait_for_loop(atomic_int* started, const atomic_bool* resume) {
+  ++*started;
+  while (!*resume) {
+    usleep(1000);
   }
 
-  return count;
+  return 42;
+}
+
+static int blocking_task(std::Io* io, atomic_int* started, const atomic_bool* resume) {
+  return io.blocking(wait_for_loop, started, resume);
 }
 
 static int depth(int n) {
@@ -219,24 +213,24 @@ static int family(std::Io* io, int n) {
 }
 
 static void looping(std::Loop<std::Heap>* io) {
-  // Una llamada que bloquea no para a las demás.
-  bool stop = false;
-  auto clock = io.async(ticks, io, &stop);
+  // El bucle debe seguir avanzando con los cuatro auxiliares ocupados.
+  atomic_int started = 0;
+  atomic_bool resume = false;
   std::Future<int, std::Loop<std::Heap>> jobs[6];
-  uint64_t begin = std::after(0);
 
   for (int i = 0; i < 6; ++i) {
-    assert(io.concurrent(&jobs[i], slow_task, io, 40) == std::OK);
+    assert(io.concurrent(&jobs[i], blocking_task, io, &started, &resume) == std::OK);
   }
 
+  while (started < 4) {
+    assert(std::sleep(io, 1000000) == std::OK);
+  }
+
+  assert(started == 4);
+  resume = true;
   for (int i = 0; i < 6; ++i) {
-    assert(jobs[i].await() == 40);
+    assert(jobs[i].await() == 42);
   }
-
-  // Cuatro auxiliares hacen seis esperas en dos tandas.
-  assert(std::after(0) - begin < 200000000);
-  stop = true;
-  assert(clock.await() >= 5);
 
   // Linux rechaza más descriptores que el límite del proceso. Ninguna tarea se cuelga.
   struct rlimit limit;
