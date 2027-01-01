@@ -22,8 +22,19 @@ cd "$d"
 cd "new app"
 "$celta" format --check src/main.c
 "$celta" check src/main.c
+mv "$pkg/libexec/celta-plan.so" "$d/engine"
 "$celta" cc -fcelta src/main.c "$pkg"/lib*/libcelta_std.a -o alone
 ./alone >/dev/null
+if "$celta" build --release; then exit 1; fi
+mv "$d/engine" "$pkg/libexec/celta-plan.so"
+test ! -e CMakeLists.txt
+"$celta" build --release -j2
+./out/celta-release/new_app | grep -q 4
+"$celta" build --release -j2 | grep -q '0 actions'
+"$celta" lsp --where . | grep -q 'out/celta-release'
+# Continúa la prueba con un proyecto de la plantilla anterior.
+sed -e 's/@NAME@/new_app/g' -e 's/@VERSION@/0.1/g' "$source/cmake/init/CMakeLists.txt" >CMakeLists.txt
+"$celta" init >/dev/null
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCELTA_INDEX=ON >/dev/null
 CELTA_CACHE_DIR="$d/cache" cmake --build build --parallel 2 >/dev/null
 ./build/new_app | grep -q 4
@@ -90,6 +101,8 @@ mv "$d/llvm" "$pkg/share/celta/llvm"
 
 # Con ASan o TSan, std también va instrumentada: el error está dentro de ella.
 if ls "$pkg"/lib*/libcelta_std.thread.a >/dev/null 2>&1; then
+    "$celta" init "$d/checked" >/dev/null
+    sed -e 's/@NAME@/checked/g' -e 's/@VERSION@/0.1/g' "$source/cmake/init/CMakeLists.txt" >"$d/checked/CMakeLists.txt"
     "$celta" init "$d/checked" >/dev/null
     cp "$source/tests/celta/project/sanitized.c" "$d/checked/src/main.c"
     cd "$d/checked"

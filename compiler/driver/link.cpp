@@ -5,6 +5,7 @@
 #include "clang/Driver/Compilation.h"
 #include "clang/Driver/ToolChain.h"
 #include "clang/Options/Options.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/BinaryFormat/Magic.h"
 #include "llvm/IR/Constants.h"
@@ -24,8 +25,11 @@
 #include "llvm/Support/Parallel.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
+#include <fcntl.h>
 #include <map>
 #include <set>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace celta {
 using namespace llvm;
@@ -424,7 +428,37 @@ class Link {
     return !failed;
   }
 
-  bool generate(Found *module, ArrayRef<Request *> requests) {
+  bool reuse(Request &request) {
+    auto ref = MemoryBuffer::getFile(request.output);
+    if (!ref || (*ref)->getBufferSize() != 32 ||
+        !llvm::all_of((*ref)->getBuffer(), llvm::isHexDigit))
+      return false;
+    auto path = entry((*ref)->getBuffer(), ".o");
+    if (!fs::exists(path))
+      return false;
+    request.output = std::move(path);
+    return true;
+  }
+
+  bool generate(Found *module, ArrayRef<Request *> batch) {
+    // Independent links can request the same specializations before either publishes them.
+    auto lock = entry(module->key, ".lock");
+    int fd = open(lock.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    auto release = scope_exit([&] {
+      if (fd >= 0)
+        close(fd);
+    });
+    SmallVector<Request *> requests;
+    if (fd >= 0 && !flock(fd, LOCK_EX)) {
+      for (auto *request : batch)
+        if (!reuse(*request))
+          requests.push_back(request);
+      if (requests.empty())
+        return true;
+    } else {
+      // Publication is atomic even on filesystems without advisory locks.
+      llvm::append_range(requests, batch);
+    }
     auto &active = module->active;
     auto &bundle = module->bundle;
     if (!bundle.expand())
@@ -529,18 +563,9 @@ class Link {
             entry(digest(common + "\n" + owner->second->key + "\n" + owner->second->results + "\n" +
                          request.generic + " " + request.shapes),
                   ".ref");
-        auto ref = MemoryBuffer::getFile(request.output);
-        if (ref && (*ref)->getBufferSize() == 32 &&
-            llvm::all_of((*ref)->getBuffer(), llvm::isHexDigit)) {
-          auto path = entry((*ref)->getBuffer(), ".o");
-          if (fs::exists(path)) {
-            request.output = path;
-            current.push_back(request);
-            continue;
-          }
-        }
         current.push_back(request);
-        missing.push_back(&current.back());
+        if (!reuse(current.back()))
+          missing.push_back(&current.back());
       }
       if (!missing.empty() && !compile(missing))
         return false;
@@ -655,6 +680,11 @@ public:
       auto instances = archive();
       if (!instances)
         return false;
+      if (auto *output = std::getenv("CELTA_INSTANCES_OUTPUT")) {
+        auto bytes = MemoryBuffer::getFile(*instances);
+        if (!bytes || replaceFile(output, (*bytes)->getBuffer()))
+          return complain("cannot publish instance archive");
+      }
       if (triple.isOSBinFormatELF()) {
         // Instances and static libraries can need each other, and the linker of GNU does not go back
         // to those of the compiler.

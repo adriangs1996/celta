@@ -42,12 +42,13 @@ int main(int argc, char **argv) {
     return found.empty();
   }
   if ((command != "check" && command != "compile" && command != "emit-llvm" &&
-       command != "cc" && command != "lsp" && command != "batch" && command != "build") ||
-      ((command == "lsp" || command == "batch") ? argc > 3 : argc < 3)) {
+       command != "cc" && command != "lsp" && command != "batch" && command != "build" && command != "test") ||
+      ((command == "lsp" || command == "batch") ? argc > 3 : (command != "build" && command != "test" && argc < 3))) {
     llvm::errs()
         << "Uso: celta init [--update] [carpeta]\n"
            "     celta {check|compile|emit-llvm} archivo.c [opciones]\n"
            "     celta cc [-fcelta [-fcelta-index]] [opciones]\n"
+           "     celta {build|test} [--release] [-jN] [--target nombre] [--triple=destino]\n"
            "     celta build [-jN] [--shared-native [--keep-thin=archivo.a]] [--pch=cabecera] directorio-de-compilación\n"
            "     celta batch [-jN] < comandos.txt\n"
            "     celta lsp [--where] [directorio-de-compilación]\n"

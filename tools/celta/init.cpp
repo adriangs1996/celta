@@ -103,10 +103,11 @@ struct Init {
       fail(target, error);
       return 1;
     }
-    bool fresh = !fs::exists(join(target, "CMakeLists.txt"));
-    copy(join(source, "init/celta.cmake"), "cmake/celta.cmake", true);
-    if (fresh) {
-      copy(join(source, "init/CMakeLists.txt"), "CMakeLists.txt", false);
+    bool legacy = fs::exists(join(target, "CMakeLists.txt"));
+    if (legacy)
+      copy(join(source, "init/celta.cmake"), "cmake/celta.cmake", true);
+    if (!legacy && !fs::exists(join(target, "build.c"))) {
+      copy(join(source, "init/build.c"), "build.c", false);
       copy(join(source, "init/main.c"), "src/main.c", false);
       copy(join(source, "init/gitignore"), ".gitignore", false);
     }
@@ -119,16 +120,17 @@ struct Init {
       for (auto &file : different)
         outs() << "  " << file << '\n';
     }
-    if (!fresh && !StringRef(read(join(target, "CMakeLists.txt"))).contains("celta.cmake"))
+    if (legacy && !StringRef(read(join(target, "CMakeLists.txt"))).contains("celta.cmake"))
       outs() << "\nEn CMakeLists.txt añade\n\n"
                 "  include(cmake/celta.cmake)                      # antes de project()\n"
                 "  find_package(CELTA "
              << version() << " REQUIRED)                # después de project()\n"
                 "  target_link_libraries(tu_objetivo PRIVATE CELTA::std)\n\n"
                 "Los objetivos que no enlazan CELTA::std siguen siendo C.\n";
-    if (!StringRef(read(join(target, ".gitignore"))).contains("compile_commands.json"))
+    if (legacy && !StringRef(read(join(target, ".gitignore"))).contains("compile_commands.json"))
       outs() << "\nEn .gitignore añade /compile_commands.json, que CMake enlaza en la raíz.\n";
-    outs() << "\nCompila con\n\n  cmake " << (fresh ? "" : "--fresh ") << "-B build && cmake --build build\n";
+    outs() << "\nCompila con\n\n  "
+           << (legacy ? "cmake --fresh -B build && cmake --build build" : "celta build") << '\n';
     return 0;
   }
 };

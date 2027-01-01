@@ -12,6 +12,12 @@ tar -xJf "$archive" -C "$CELTA_PREFIX"
 celta="$CELTA_PREFIX/bin/celta"
 "$celta" --version
 "$celta" init ejemplo
+(
+    cd ejemplo
+    "$celta" build --release
+    ./out/celta-release/ejemplo | grep -Fx '4 palabras distintas'
+    "$celta" build --release | grep -F '0 actions'
+)
 if [ -f /etc/alpine-release ]; then
     "$celta" cc -dumpmachine | grep -q musl
     # Telar enlaza su servidor estáticamente en Alpine.
@@ -20,6 +26,9 @@ if [ -f /etc/alpine-release ]; then
     if grep -E 'INTERP|NEEDED' elf; then exit 1; fi
     ./server | grep -Fx '4 palabras distintas'
 fi
+sed -e 's/@NAME@/ejemplo/g' -e 's/@VERSION@/0.1/g' \
+    "$CELTA_PREFIX/share/celta/init/CMakeLists.txt" >ejemplo/CMakeLists.txt
+"$celta" init ejemplo
 cmake -S ejemplo -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/ejemplo | grep -Fx '4 palabras distintas'

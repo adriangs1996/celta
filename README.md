@@ -201,19 +201,20 @@ Enable the extensions per source file with `celta cc -fcelta`. Compile plain
 C with `celta cc -std=c23`. Keep ordinary C declarations at the boundary
 between independently built binaries and use `celta cc` for the final link.
 
-For a new project with CMake and the standard library, run the following
-outside this repository.
+For a new project with the standard library, run the following outside
+this repository.
 
 ```sh
 celta init demo
-cmake -S demo -B demo/build
-cmake --build demo/build
-./demo/build/demo
+cd demo
+celta build
+./out/celta-debug/demo
 ```
 
-For a clean build with CMake and Ninja, you can have Celta schedule the
-[whole project](docs/tooling.md#clean-project-builds), including links.
-Use a separate build directory for incremental builds with `cmake --build`.
+Define executables, libraries, generators, and tests in [`build.c`](docs/tooling.md#native-projects).
+`celta build` and `celta test` run that file with your permissions, so use
+them only in trusted projects. [Existing CMake projects](docs/tooling.md#cmake-projects)
+can keep their build configuration.
 
 ## Explore further
 

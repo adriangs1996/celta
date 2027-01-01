@@ -11,6 +11,6 @@ name="celta-$version-$system-$(uname -m)"
 mkdir -p "$source/dist"
 # Un prefijo compartido tiene más cosas.
 cd "$prefix"
-tar -cJf "$source/dist/$name.tar.xz" bin/celta libexec/celta-compiler include/std lib/libcelta_* \
+tar -cJf "$source/dist/$name.tar.xz" bin/celta libexec/celta-compiler libexec/celta-plan.so include/celta include/std lib/libcelta_* \
     lib/cmake/CELTA share/celta share/licenses/CELTA
 echo "$source/dist/$name.tar.xz"

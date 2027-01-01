@@ -86,6 +86,10 @@ cambiado otra función del mismo archivo.
 Los [genéricos separados](../docs/interfaz-y-codigo.md#7-traducción) se
 guardan individualmente. Dentro del proceso se conserva el IR de la última
 tanda de cada módulo para reutilizar las definiciones que ya están disponibles.
+Cuando varios enlaces piden instancias del mismo módulo, el primero toma un
+bloqueo de archivo. El siguiente vuelve a comprobar las referencias y sus
+objetos antes de generar lo que aún falte. Si el sistema de archivos no admite
+el bloqueo, la publicación sigue siendo atómica y puede repetirse trabajo.
 
 Cuando el SDK de compilación ofrece el paquete CMake de LLD, el enlace simple
 se ejecuta en el proceso mediante LLD para Mach-O o ELF. Las órdenes que
@@ -117,14 +121,74 @@ opciones de destino y `-O3` por defecto.
 
 ## Compilar un proyecto
 
+Desde la raíz, `celta build` lee [build.c](../cmake/init/build.c) usando la
+[API del SDK](../include/celta/build.h). El archivo puede incluir otros archivos Celta.
+
+```c
+#include <celta/build.h>
+
+void build(celta::Build* b) {
+  auto core = b.static_library(b"core");
+  core.source(b"src/core.c");
+  core.public_flag(b"-Iinclude");
+  auto app = b.executable(b"app");
+  app.source(b"src/main.c");
+  app.link(core);
+  auto test = b.test(b"core.test");
+  test.source(b"tests/core.c");
+  test.link(core);
+}
+```
+
+- `celta build --release -j8 --target app` genera `out/celta-release/app`.
+  Sin `--release` se usa `out/celta-debug`. `celta test --target core.test` vuelve
+  a ejecutar la prueba incluso si su binario está al día. Sin selector se construyen
+  los productos del modo elegido, salvo los marcados con `optional()`.
+- `source` toma una ruta relativa al proyecto o absoluta. `flag` añade un argumento
+  a la compilación, `link_flag` al enlace y `source_flag` a una sola unidad.
+  Usa `c23()` para C ordinario. Las bibliotecas propagan sus opciones públicas mediante
+  `link`. Usa `public_link` para reexportarlas. `--triple=...` cambia el destino
+  de las unidades y el enlace. El SDK y las bibliotecas deben admitir ese destino.
+- `b.command(nombre, herramienta)` declara un generador. Declara cada entrada con
+  `input`, cada salida relativa al árbol con `output` y los argumentos de la orden con
+  `arg`. Pasa cada ruta de salida como argumento independiente para escribir en un
+  temporal. `path()` da la primera ruta absoluta. El consumidor usa `input` si necesita
+  su contenido o `after` para esperar al productor. Incluye scripts y datos leídos
+  indirectamente en las entradas. El generador debe depender solo de sus entradas y
+  argumentos declarados.
+- Celta guarda el ejecutable de configuración y lo ejecuta en cada invocación.
+  Es código del proyecto con los permisos del usuario. La configuración y la política
+  de ejecución residen en [Celta](../tools/celta/build/). El [driver](driver/native.cpp)
+  valida la transferencia, usa Clang y LLVM, comprueba los manifiestos y llama al
+  [planificador](../tools/celta/build/schedule.c) por la ABI de C.
+- El primer enlace listo tiene prioridad. Mientras haya un enlace activo se
+  prefiere avanzar las demás tareas para reducir la competencia por la CPU y
+  la caché de instancias. Cuando solo hay enlaces listos pueden correr en paralelo.
+- `compile_commands.json` contiene las variantes de compilación y `products.json`
+  describe las entradas, argumentos y salidas de los productos declarados. Ambos están
+  en el árbol elegido. `CELTA_BUILD_TRACE=1` escribe `.celta/trace.json` con tiempos,
+  prioridades y motivos de recompilación. El estado es local al árbol y al SDK.
+- Si una receta combina fuentes con `-include /ruta/absoluta/fuente.c`, la base
+  de compilación incluye una fila `-fsyntax-only` por fuente incluida con sus
+  inclusiones anteriores. Comparten la salida de la unidad real. La receta debe
+  garantizar que puedan compartir macros y declaraciones internas.
+
+Las unidades de una compilación comparten los nombres, el contenido y los
+resultados de búsqueda de cabeceras. Cada frontend registra solo las rutas que
+consulta, incluidas las ausentes. Para ver el efecto de agrupar unidades,
+reutilizar objetos y limitar ThinLTO, consulta la
+[medición de Telar C23](../docs/rendimiento-telar.md).
+
+### Adaptador de CMake y Ninja
+
 En un directorio nuevo de CMake configurado con este Celta y el generador
 Ninja, `celta build [-jN] [--shared-native [--keep-thin=archivo.a]] [--pch=cabecera] directorio` construye el destino
 `all`. Usa un árbol de confianza, ya que el comando ejecuta las órdenes del
 proyecto. Requiere un Ninja con `-t compdb-targets -x` y `-t graph`. Ninja solo
 exporta las órdenes y las dependencias. El [planificador](driver/build.cpp)
 resuelve los alias, las dependencias de orden y las salidas secundarias.
-Da prioridad a los requisitos de los enlaces con más dependencias y empieza
-cada enlace en cuanto tiene sus entradas. Si falla una tarea deja de lanzar
+Da prioridad a los requisitos de los enlaces con más dependencias y usa la misma
+política de concurrencia que el build nativo. Si falla una tarea deja de lanzar
 trabajos y espera a los que están en curso.
 
 El límite de trabajos simultáneos es `N` o el número de procesadores lógicos

@@ -1,4 +1,6 @@
 #include "build.h"
+#include "snapshot.h"
+#include "clang/Lex/Preprocessor.h"
 #include "consumers.h"
 #include "cache.h"
 #include "link.h"
@@ -113,7 +115,7 @@ static int runInvocation(const std::string &sdk,
                          const std::string &include, const std::string &triple,
                          llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> vfs,
                          bool hasSpanHeader, ArrayRef<std::string> rawArgs,
-                         celta::InstanceModule *module = nullptr, bool worker = false) {
+                         celta::InstanceModule *module = nullptr, bool worker = false, bool *reusable = nullptr) {
   if (rawArgs.empty())
     return 2;
   StringRef command = rawArgs.front();
@@ -137,6 +139,7 @@ static int runInvocation(const std::string &sdk,
     llvm::errs()
         << "Uso: celta {check|compile|emit-llvm} archivo.c [opciones]\n"
            "     celta cc [-fcelta [-fcelta-index]] [opciones]\n"
+           "     celta {build|test} [--release] [-jN] [--target nombre] [--triple=destino]\n"
            "     celta build [-jN] [--shared-native [--keep-thin=archivo.a]] [--pch=cabecera] directorio-de-compilación\n"
            "     celta batch [-jN] < comandos.txt\n"
            "     celta lsp [directorio-de-compilación]\n"
@@ -217,13 +220,17 @@ static int runInvocation(const std::string &sdk,
       module->compiler = std::move(compiler);
       return !module->prepare();
     }
-    if (!compiler->getLangOpts().Celta)
-      return !compiler->ExecuteAction(*cc1);
     auto session = base;
-    bool ir = !fopts.Inputs.empty() &&
-              fopts.Inputs.front().getKind().getLanguage() == Language::LLVM_IR;
-    cc1 = celta::withDialect(std::move(cc1), ir ? nullptr : &session);
-    return !compiler->ExecuteAction(*cc1);
+    if (compiler->getLangOpts().Celta) {
+      bool ir = !fopts.Inputs.empty() &&
+                fopts.Inputs.front().getKind().getLanguage() == Language::LLVM_IR;
+      cc1 = celta::withDialect(std::move(cc1), ir ? nullptr : &session);
+    }
+    bool ok = compiler->ExecuteAction(*cc1);
+    if (reusable && (compiler->getDiagnostics().getNumWarnings() ||
+                     (compiler->hasPreprocessor() && compiler->getPreprocessor().SawDateOrTime())))
+      *reusable = false;
+    return !ok;
   };
   bool dialect =
       !action && llvm::is_contained(commandLine, StringRef("-fcelta"));
@@ -296,7 +303,8 @@ int main(int argc, char **argv) {
   StringRef command = argc > 1 ? argv[1] : "";
   unsigned workers = 0;
   StringRef directory, header;
-  bool sharedNative = false;
+  bool sharedNative = false, release = false;
+  StringRef product, targetTriple;
   SmallVector<StringRef> keepThin;
   auto validOptions = [&] {
     for (int i = 2; i < argc; ++i) {
@@ -304,6 +312,13 @@ int main(int argc, char **argv) {
       if (!workers && option.consume_front("-j")) {
         if (option.getAsInteger(10, workers) || !workers)
           return false;
+      } else if (command != "batch" && option == "--release" && !release) {
+        release = true;
+      } else if (command != "batch" && option == "--target" && product.empty() && i+1 < argc) {
+        product = argv[++i];
+        if (product.empty()) return false;
+      } else if (command != "batch" && targetTriple.empty() && option.consume_front("--triple=") && !option.empty()) {
+        targetTriple = option;
       } else if (command == "build" && option == "--shared-native" && !sharedNative) {
         sharedNative = true;
       } else if (command == "build" && option.consume_front("--keep-thin=")) {
@@ -319,16 +334,18 @@ int main(int argc, char **argv) {
       else
         return false;
     }
-    return command == "batch" || (!directory.empty() && (keepThin.empty() || sharedNative));
+    if (directory.empty()) return !sharedNative && header.empty() && keepThin.empty();
+    return !release && product.empty() && targetTriple.empty() && (keepThin.empty() || sharedNative);
   };
   if ((command != "check" && command != "compile" && command != "emit-llvm" &&
-       command != "cc" && command != "lsp" && command != "batch" && command != "build") ||
+       command != "cc" && command != "lsp" && command != "batch" && command != "build" && command != "test") ||
       (command == "lsp"     ? argc > 3
-       : command == "batch" || command == "build" ? !validOptions()
+       : command == "batch" || command == "build" || command == "test" ? !validOptions()
                             : argc < 3)) {
     llvm::errs()
         << "Uso: celta {check|compile|emit-llvm} archivo.c [opciones]\n"
            "     celta cc [-fcelta [-fcelta-index]] [opciones]\n"
+           "     celta {build|test} [--release] [-jN] [--target nombre] [--triple=destino]\n"
            "     celta build [-jN] [--shared-native [--keep-thin=archivo.a]] [--pch=cabecera] directorio-de-compilación\n"
            "     celta batch [-jN] < comandos.txt\n"
            "     celta lsp [directorio-de-compilación]\n"
@@ -368,8 +385,16 @@ int main(int argc, char **argv) {
     return runInvocation(sdk, include, triple, llvm::vfs::createPhysicalFileSystem(), hasSpanHeader,
                          args, nullptr, true);
   };
-  if (command == "build") {
+  if (command == "build" || command == "test") {
     initNativeTarget();
+    if (directory.empty()) {
+      auto tracked = [&](ArrayRef<std::string> flags, celta::tracking::Inputs &files) {
+        return runInvocation(sdk, include, triple, &files, hasSpanHeader, flags,
+                             nullptr, true, &files.reusable);
+      };
+      return celta::nativeProject(sdk, workers, release, command == "test", product,
+                                  targetTriple, tracked);
+    }
     return celta::buildProject(directory, include + "/../bin/celta", header, workers,
                                sharedNative, keepThin, compile);
   }

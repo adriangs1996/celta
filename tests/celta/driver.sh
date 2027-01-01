@@ -34,7 +34,11 @@ reject_usage lsp dir1 dir2
 reject_usage batch extra
 reject_usage batch -j0
 reject_usage batch -jbad
-reject_usage build
+reject build
+reject test
+reject_usage build --target
+reject_usage test --release --release
+reject_usage build --release .
 reject_usage build -j0 .
 reject_usage build -j1 -j2 .
 reject_usage build --pch= .

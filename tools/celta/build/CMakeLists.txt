@@ -1,0 +1,16 @@
+include("${PROJECT_SOURCE_DIR}/cmake/CELTANative.cmake")
+string(REPLACE "<CMAKE_C_COMPILER>" "\"${celta_driver}\" cc"
+    CMAKE_C_CREATE_SHARED_MODULE "${CMAKE_C_CREATE_SHARED_MODULE}")
+add_library(celta_build STATIC project.c)
+add_library(celta-plan MODULE schedule.c)
+set_target_properties(celta-plan PROPERTIES PREFIX "" SUFFIX ".so"
+    LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/${CMAKE_INSTALL_LIBEXECDIR}")
+set_target_properties(celta_build PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+foreach(target celta_build celta-plan)
+    celta_native(${target})
+    target_link_libraries(${target} PRIVATE celta_std)
+endforeach()
+configure_file("${PROJECT_SOURCE_DIR}/include/celta/build.h" "${PROJECT_BINARY_DIR}/include/celta/build.h" COPYONLY)
+install(TARGETS celta-plan LIBRARY DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}")
+install(TARGETS celta_build ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+install(FILES "${PROJECT_SOURCE_DIR}/include/celta/build.h" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/celta")

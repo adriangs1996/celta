@@ -19,10 +19,11 @@ struct Writer {
   template <class... T> void operator()(const T &...values) { (put(values), ...); }
 
 private:
-  void put(const std::string &text) {
+  void put(llvm::StringRef text) {
     put(uint32_t(text.size()));
-    data += text;
+    data.append(text.data(), text.size());
   }
+  void put(const std::string &text) { put(llvm::StringRef(text)); }
   template <Plain T> void put(const T &value) {
     data.append(reinterpret_cast<const char *>(&value), sizeof(T));
   }

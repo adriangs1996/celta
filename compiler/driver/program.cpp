@@ -1,3 +1,4 @@
+#include "snapshot.h"
 #include "cache.h"
 #include "link.h"
 #include "wire.h"
@@ -55,60 +56,8 @@ bool simple(StringRef arg) {
           !arg.starts_with("-Wa,"));
 }
 
-// One immutable copy of each header per build, including the bytes used for its digest.
-struct Snapshot {
-  struct Entry {
-    std::once_flag once;
-    ErrorOr<vfs::Status> info = std::errc::no_such_file_or_directory;
-    std::unique_ptr<MemoryBuffer> bytes;
-    std::string key;
-
-    void read(StringRef path) {
-      auto fs = vfs::getRealFileSystem();
-      info = fs->status(path);
-      if (!info) {
-        if (info.getError() == std::errc::no_such_file_or_directory)
-          key = "-";
-        return;
-      }
-      auto id = info->getUniqueID();
-      Writer state;
-      state(id.getDevice(), id.getFile(), info->getType());
-      if (info->isRegularFile()) {
-        auto data = fs->getBufferForFile(path);
-        if (!data)
-          return;
-        bytes = std::move(*data);
-        state(info->getLastModificationTime().time_since_epoch().count(),
-              digest(bytes->getBuffer()));
-      } else if (!info->isDirectory())
-        return;
-      key = digest(state.data);
-    }
-  };
-
-  struct File final : vfs::File {
-    const Entry &entry;
-    explicit File(const Entry &entry) : entry(entry) {}
-    ErrorOr<vfs::Status> status() override { return entry.info; }
-    ErrorOr<std::unique_ptr<MemoryBuffer>> getBuffer(const Twine &name, int64_t, bool nul,
-                                                     bool) override {
-      return MemoryBuffer::getMemBuffer(entry.bytes->getBuffer(), name.str(), nul);
-    }
-    std::error_code close() override { return {}; }
-  };
-
-  std::mutex mutex;
-  std::map<std::string, Entry> files;
-
-  const Entry &get(const std::string &path) {
-    std::unique_lock lock(mutex);
-    auto &entry = files[path];
-    lock.unlock();
-    std::call_once(entry.once, [&] { entry.read(path); });
-    return entry;
-  }
-};
+using tracking::Inputs;
+using tracking::Snapshot;
 
 // Empty callers are roots, including escaped addresses and references from data.
 struct Summary {
@@ -173,83 +122,6 @@ struct Manifest {
 
   template <class IO> void fields(IO &io) {
     io(micros, objects, removed, summary.opaque, summary.candidates, summary.edges);
-  }
-};
-
-// A newly created header earlier on the search path invalidates the old answer too.
-class Inputs final : public vfs::ProxyFileSystem {
-  Snapshot &snapshot;
-  std::map<std::string, const Snapshot::Entry *> files;
-
-  const Snapshot::Entry &observe(const Twine &path) {
-    auto [it, fresh] = files.try_emplace(path.str());
-    if (fresh) {
-      it->second = &snapshot.get(it->first);
-      if (it->second->key.empty())
-        reusable = false;
-    }
-    return *it->second;
-  }
-
-public:
-  bool reusable = true;
-  explicit Inputs(Snapshot &snapshot)
-      : ProxyFileSystem(vfs::getRealFileSystem()), snapshot(snapshot) {}
-
-  ErrorOr<vfs::Status> status(const Twine &path) override { return observe(path).info; }
-  bool exists(const Twine &path) override { return bool(status(path)); }
-  ErrorOr<std::unique_ptr<vfs::File>> openFileForRead(const Twine &path) override {
-    auto &entry = observe(path);
-    if (!entry.info)
-      return entry.info.getError();
-    if (entry.bytes)
-      return std::make_unique<Snapshot::File>(entry);
-    return ProxyFileSystem::openFileForRead(path);
-  }
-  vfs::directory_iterator dir_begin(const Twine &dir, std::error_code &error) override {
-    reusable = false;
-    return ProxyFileSystem::dir_begin(dir, error);
-  }
-
-  bool lookup(StringRef file, Manifest &manifest) {
-    auto buffer = MemoryBuffer::getFile(file);
-    if (!buffer)
-      return false;
-    StringRef bytes = (*buffer)->getBuffer();
-    if (bytes.size() < 32 || digest(bytes.drop_front(32)) != bytes.take_front(32))
-      return false;
-    Reader read{bytes.drop_front(32)};
-    Manifest saved;
-    if (!read(saved) || saved.objects.empty() || read.data.empty())
-      return false;
-    manifest.micros = saved.micros;
-    std::string path, key;
-    while (!read.data.empty())
-      if (!read(path, key) || key.empty() || snapshot.get(path).key != key)
-        return false;
-    for (auto &object : saved.objects) {
-      if (object != sys::path::filename(object) || !StringRef(object).starts_with("llvmcache-") ||
-          !StringRef(object).ends_with(".obj"))
-        return false;
-      object = (sys::path::parent_path(file) + "/" + object).str();
-      if (!sys::fs::exists(object))
-        return false;
-    }
-    manifest = std::move(saved);
-    return true;
-  }
-
-  void store(StringRef file, Manifest manifest) {
-    if (!reusable || files.empty())
-      return;
-    Writer write;
-    for (auto &object : manifest.objects)
-      object = sys::path::filename(object).str();
-    write(manifest);
-    for (auto &[path, entry] : files)
-      write(path, entry->key);
-    // The IR cache already owns the objects if the manifest cannot be saved.
-    replaceFile(file, digest(write.data) + write.data);
   }
 };
 

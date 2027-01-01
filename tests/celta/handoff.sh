@@ -9,6 +9,9 @@ cd "$d"
 celta="$pkg/bin/celta"
 export CELTA_LLVM_ROOT="$(dirname "$(dirname "$2")")"
 test -f "$pkg/$5/libcelta_std.a"
+test -f "$pkg/$5/libcelta_build.a"
+test -f "$pkg/include/celta/build.h"
+test -f "$pkg/libexec/celta-plan.so"
 test ! -e "$pkg/include/cdelta"
 for file in "$pkg/include/std/testing.h" "$pkg/$5/libcelta_testing.a"; do
     if [ "$6" = 1 ]; then test -f "$file"; else test ! -e "$file"; fi

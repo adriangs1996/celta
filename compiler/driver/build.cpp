@@ -1,4 +1,7 @@
-#include "build.h"
+#include "jobs.h"
+#include "cache.h"
+#include "wire.h"
+#include <dlfcn.h>
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FileUtilities.h"
@@ -10,29 +13,16 @@
 #include "llvm/Support/Program.h"
 #include "llvm/Support/ThreadPool.h"
 #include <chrono>
-#include <condition_variable>
 #include <cstdlib>
 #include <map>
 #include <mutex>
-#include <queue>
 #include <set>
 
 namespace celta {
-namespace {
+namespace jobs {
 using namespace llvm;
 namespace fs = sys::fs;
 using Clock = std::chrono::steady_clock;
-using Args = std::vector<std::string>;
-
-struct Job {
-  std::string output, command;
-  Args args;
-  enum { Link, Tool, Object } kind = Tool;
-  std::set<size_t> inputs;
-  std::vector<size_t> users;
-  size_t priority = SIZE_MAX;
-};
-
 std::unique_ptr<MemoryBuffer> exportPlan(StringRef ninja, StringRef tool, ArrayRef<Job> jobs = {}) {
   SmallString<128> path;
   if (auto ec = fs::createTemporaryFile("celta-build", "txt", path)) {
@@ -91,13 +81,13 @@ bool readCommands(MemoryBuffer &text, StringRef compiler, std::vector<Job> &jobs
         command->find_first_of("|&;$<>*?[]()~#`\n") == StringRef::npos &&
         is_contained(args, "-c") && !is_contained(args, "-fcelta-index") &&
         StringRef(args.back()).ends_with(".c") && output->ends_with(".o")) {
-      job.kind = Job::Object;
+      job.kind = Object;
       args.erase(args.begin());
       job.args = std::move(args);
     } else if (is_contained(args, "cc") && !is_contained(args, "-c"))
-      job.kind = Job::Link;
+      job.kind = Link;
     else if (output->ends_with(".o"))
-      job.kind = Job::Object;
+      job.kind = Object;
   }
   return true;
 }
@@ -179,13 +169,13 @@ bool readEdges(MemoryBuffer &text, std::vector<Job> &jobs) {
 bool shareNativeObjects(std::vector<Job> &jobs, ArrayRef<StringRef> keepThin) {
   std::vector<unsigned> links(jobs.size());
   for (auto &job : jobs) {
-    if (job.kind != Job::Link)
+    if (job.kind != Link || job.keep)
       continue;
     std::set<size_t> objects;
     for (auto i : job.inputs) {
       if (StringRef(jobs[i].output).ends_with(".a"))
         objects.insert(jobs[i].inputs.begin(), jobs[i].inputs.end());
-      else if (jobs[i].kind == Job::Object)
+      else if (jobs[i].kind == Object)
         objects.insert(i);
     }
     for (auto i : objects)
@@ -222,16 +212,20 @@ bool shareNativeObjects(std::vector<Job> &jobs, ArrayRef<StringRef> keepThin) {
 
 // Only reuse a requested plain C header with identical flags, before any
 // generated inputs. The tail is CMake's per-source dependency and output list.
-size_t precompile(std::vector<Job> &jobs, StringRef header) {
+size_t precompile(std::vector<Job> &jobs, StringRef header, StringRef root) {
   std::map<Args, std::vector<size_t>> groups;
   for (auto [i, job] : enumerate(jobs)) {
     auto &args = job.args;
-    if (!job.inputs.empty() || args.size() < 12 || !StringRef(args.back()).ends_with(".c"))
+    if (job.kind != Object || !job.inputs.empty() || args.size() < 8 || !StringRef(args.back()).ends_with(".c"))
       continue;
-    auto tail = args.end() - 9;
-    if (tail[0] != "-MD" || tail[1] != "-MT" || tail[3] != "-MF" || tail[5] != "-o" ||
-        tail[6] != job.output || tail[7] != "-c")
+    auto tail = args.end() - 4;
+    if (tail[0] != "-o" || tail[1] != job.output || tail[2] != "-c")
       continue;
+    if (root.empty()) {
+      if (args.size() < 12 || tail[-5] != "-MD" || tail[-4] != "-MT" || tail[-2] != "-MF")
+        continue;
+      tail -= 5;
+    }
     auto include = std::find(args.begin(), tail, "-include");
     if (include == tail || include + 1 == tail ||
         (include[1] != header && !fs::equivalent(include[1], header)) ||
@@ -245,8 +239,17 @@ size_t precompile(std::vector<Job> &jobs, StringRef header) {
       continue;
     size_t index = jobs.size();
     auto &pch = jobs.emplace_back();
-    pch.kind = Job::Object;
+    pch.kind = Object;
     pch.output = ".celta-pch/" + std::to_string(count++) + ".pch";
+    if (!root.empty()) {
+      // Adding another group must not invalidate previously built headers.
+      Writer key;
+      key(flags);
+      pch.output = (root + "/.celta-pch/" + digest(key.data) + ".pch").str();
+      pch.selected = false;
+      pch.outputs = {pch.output};
+      pch.files = {header.str()};
+    }
     pch.args = flags;
     auto include = llvm::find(pch.args, "-include");
     size_t offset = include - pch.args.begin();
@@ -256,36 +259,59 @@ size_t precompile(std::vector<Job> &jobs, StringRef header) {
       jobs[i].args[offset] = "-include-pch";
       jobs[i].args[offset + 1] = pch.output;
       jobs[i].inputs.insert(index);
+      jobs[i].files.push_back(pch.output);
     }
   }
   return count;
 }
 
-size_t prioritize(std::vector<Job> &jobs) {
-  std::vector<std::pair<size_t, std::set<size_t>>> links;
-  for (auto [i, job] : enumerate(jobs)) {
-    for (auto input : job.inputs)
-      jobs[input].users.push_back(i);
-    if (job.kind != Job::Link)
-      continue;
-    auto &deps = links.emplace_back(i, std::set<size_t>()).second;
-    auto visit = [&](auto &self, size_t index) -> void {
-      if (deps.insert(index).second)
-        for (auto input : jobs[index].inputs)
-          self(self, input);
-    };
-    visit(visit, i);
+int schedule(std::vector<Job> &jobs, unsigned workers, function_ref<int(size_t)> current,
+             function_ref<int(size_t, unsigned)> run) {
+  auto library = (sys::path::parent_path(programPath()) + "/celta-plan.so").str();
+  void *engine = dlopen(library.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!engine) {
+    errs() << "celta: " << dlerror() << '\n';
+    return 1;
   }
-  // Start the biggest links early, while independent work can still overlap them.
-  llvm::sort(links, [&](auto &a, auto &b) {
-    if (a.second.size() != b.second.size())
-      return a.second.size() > b.second.size();
-    return jobs[a.first].output < jobs[b.first].output;
-  });
-  for (auto [rank, link] : enumerate(links))
-    for (auto i : link.second)
-      jobs[i].priority = std::min(jobs[i].priority, rank);
-  return links.size();
+  auto entry = reinterpret_cast<decltype(&celta_schedule)>(dlsym(engine, "celta_schedule"));
+  if (!entry) {
+    errs() << "celta: missing celta_schedule in " << library << '\n';
+    dlclose(engine);
+    return 1;
+  }
+  struct Context {
+    unsigned workers;
+    std::vector<Job> &jobs;
+    BuildJob *plan;
+    decltype(current) check;
+    decltype(run) perform;
+  } context{workers, jobs, nullptr, current, run};
+  std::vector<BuildJob> plan;
+  std::vector<std::vector<size_t>> edges;
+  for (auto &job : jobs) {
+    auto &inputs = edges.emplace_back(job.inputs.begin(), job.inputs.end());
+    plan.push_back({job.output.c_str(), inputs.data(), inputs.size(), 0, job.kind, job.selected});
+  }
+  context.plan = plan.data();
+  BuildDriver api{CELTA_PLAN_VERSION, sizeof(BuildDriver), &context, plan.data(), plan.size(),
+    [](void *driver, void (*worker)(void *, unsigned), void *state) {
+      auto &context = *static_cast<Context *>(driver);
+      for (auto [i, job] : enumerate(context.jobs))
+        job.priority = context.plan[i].priority;
+      auto strategy = hardware_concurrency(context.workers);
+      strategy.Limit = true;
+      DefaultThreadPool pool(strategy);
+      for (unsigned i = 0; i < pool.getMaxConcurrency(); ++i)
+        pool.async([=] { worker(state, i); });
+      pool.wait();
+    },
+    [](void *driver, size_t i) { return static_cast<Context *>(driver)->check(i); },
+    [](void *driver, size_t i, unsigned worker) {
+      return static_cast<Context *>(driver)->perform(i, worker);
+    }};
+  int result = entry(&api);
+  dlclose(engine);
+  return result;
 }
 
 bool fresh(StringRef output) {
@@ -299,14 +325,6 @@ bool fresh(StringRef output) {
 
 int execute(std::vector<Job> &jobs, unsigned workers, Clock::time_point start,
             function_ref<int(ArrayRef<std::string>)> compile) {
-  auto later = [&](size_t i, size_t j) {
-    return std::tie(jobs[i].kind, jobs[i].priority, i) >
-           std::tie(jobs[j].kind, jobs[j].priority, j);
-  };
-  std::priority_queue<size_t, std::vector<size_t>, decltype(later)> ready(later);
-  for (auto [i, job] : enumerate(jobs))
-    if (job.inputs.empty())
-      ready.push(i);
   auto run = [&](const Job &job) {
     auto parent = sys::path::parent_path(job.output);
     if (!parent.empty())
@@ -324,49 +342,24 @@ int execute(std::vector<Job> &jobs, unsigned workers, Clock::time_point start,
     outs().flush();
   };
   std::mutex mutex;
-  std::condition_variable changed;
-  bool failed = false;
-  size_t remaining = jobs.size();
-  auto worker = [&] {
-    std::unique_lock lock(mutex);
-    while (true) {
-      changed.wait(lock, [&] { return failed || !remaining || !ready.empty(); });
-      if (failed || !remaining)
-        return;
-      size_t i = ready.top();
-      ready.pop();
-      auto &job = jobs[i];
-      lock.unlock();
-      bool success = run(job);
-      lock.lock();
-      if (!success) {
-        errs() << "celta: build failed for " << job.output << '\n';
-        failed = true;
-      } else {
-        if (job.kind == Job::Link)
-          progress(job.output);
-        --remaining;
-        for (auto user : job.users) {
-          jobs[user].inputs.erase(i);
-          if (jobs[user].inputs.empty())
-            ready.push(user);
-        }
-      }
-      changed.notify_all();
-    }
-  };
-  auto strategy = hardware_concurrency(workers);
-  strategy.Limit = true;
-  DefaultThreadPool pool(strategy);
-  for (unsigned i = 0; i < pool.getMaxConcurrency(); ++i)
-    pool.async(worker);
-  pool.wait();
-  if (failed)
-    return 1;
+  int result = schedule(jobs, workers, [](size_t) { return 0; }, [&](size_t i, unsigned) {
+    auto &job = jobs[i];
+    bool success = run(job);
+    std::lock_guard lock(mutex);
+    if (!success)
+      errs() << "celta: build failed for " << job.output << '\n';
+    else if (job.kind == Link)
+      progress(job.output);
+    return success ? 0 : 1;
+  });
+  if (result)
+    return result;
   progress("all");
   return 0;
 }
-} // namespace
+} // namespace jobs
+
+using namespace jobs;
 
 int buildProject(StringRef directory, StringRef compiler, StringRef header,
                  unsigned workers, bool sharedNative, llvm::ArrayRef<llvm::StringRef> keepThin,
@@ -419,7 +412,7 @@ int buildProject(StringRef directory, StringRef compiler, StringRef header,
     errs() << "celta: expected a new .celta-pch directory\n";
     return 1;
   }
-  size_t links = prioritize(jobs);
+  size_t links = count_if(jobs, [](const Job &job) { return job.kind == Link; });
   outs() << objects << " compilations, " << headers << " precompiled headers, " << links
          << " links\n";
   outs().flush();

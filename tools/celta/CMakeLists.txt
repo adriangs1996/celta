@@ -1,9 +1,13 @@
 add_executable(celta-compiler lsp.cpp analysis.cpp process.cpp project.cpp database.cpp format/format.cpp
     "${PROJECT_SOURCE_DIR}/compiler/driver/build.cpp"
+    "${PROJECT_SOURCE_DIR}/compiler/driver/native.cpp"
     "${PROJECT_SOURCE_DIR}/compiler/driver/compiler.cpp"
     "${PROJECT_SOURCE_DIR}/compiler/driver/link.cpp"
     "${PROJECT_SOURCE_DIR}/compiler/driver/program.cpp")
 target_link_libraries(celta-compiler PRIVATE celta-frontend LLVMSupportLSP)
+target_link_libraries(celta-compiler PRIVATE ${CMAKE_DL_LIBS})
+target_compile_definitions(celta-compiler PRIVATE CELTA_LIB_DIR="${CMAKE_INSTALL_LIBDIR}")
+target_include_directories(celta-compiler PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/build")
 find_package(LLD CONFIG QUIET PATHS "${celta_llvm_root}/lib/cmake/lld" NO_DEFAULT_PATH)
 if(LLD_FOUND)
     target_compile_definitions(celta-compiler PRIVATE CELTA_WITH_LLD)
@@ -173,6 +177,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     celta_test(D-03 cc)
     celta_test(D-04 workflow)
     celta_test(D-05 build)
+    celta_test(D-06 native)
+    set_tests_properties(celta.frontend.D-06 PROPERTIES TIMEOUT 180)
     set_tests_properties(celta.frontend.D-05 PROPERTIES SKIP_RETURN_CODE 77)
     celta_test(P-01 platform)
     celta_test(P-02 package "${PROJECT_BINARY_DIR}")

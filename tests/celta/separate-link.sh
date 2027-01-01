@@ -23,6 +23,7 @@ for unit in game team ranking; do compile "$unit"; done
 ./game
 
 # Varios enlaces a la vez comparten una caché vacía.
+serial=$(count)
 rm -rf cache
 jobs=
 for n in 1 2 3 4 5 6; do
@@ -31,6 +32,15 @@ for n in 1 2 3 4 5 6; do
 done
 for job in $jobs; do wait "$job"; done
 for n in 1 2 3 4 5 6; do "./game$n"; done
+test "$(count)" = "$serial"
+# Una referencia sin objeto debe reconstruirse incluso tras adquirir el bloqueo.
+for ref in cache/*.ref; do
+    rm "cache/llvmcache-$(cat "$ref").o"
+    break
+done
+"$celta" cc game.o team.o ranking.o "$std" -o recovered
+./recovered
+test "$(count)" = "$serial"
 
 # El programa enlazado no conserva los datos del paso de enlace.
 "$bin/llvm-readobj" --sections game >sections
