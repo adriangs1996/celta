@@ -300,14 +300,14 @@ Build either image from the repository root on Linux or Docker Desktop.
 Both install Celta in `/usr/local` and include CMake and Ninja.
 
 ```sh
-docker build -f packaging/Dockerfile -t celta:0.1.2 .
-docker build -f packaging/Dockerfile --build-arg LIBC=alpine -t celta:0.1.2-alpine .
+docker build -f packaging/Dockerfile -t celta:0.1.3 .
+docker build -f packaging/Dockerfile --build-arg LIBC=alpine -t celta:0.1.3-alpine .
 ```
 
 From a client project, mount the sources and use a separate Linux build directory.
 
 ```sh
-docker run --rm -v "$PWD:/src" -w /src celta:0.1.2 sh -c 'cmake -B build/linux -G Ninja && cmake --build build/linux'
+docker run --rm -v "$PWD:/src" -w /src celta:0.1.3 sh -c 'cmake -B build/linux -G Ninja && cmake --build build/linux'
 ```
 
 The [CI workflow](../.github/workflows/ci.yml) tests pull requests and
@@ -324,12 +324,12 @@ five SDK archives as artifacts. Locally, `sh packaging/check.sh "$prefix"`
 creates the host archive under `dist/` and tests it.
 
 Pushing a tag `vX.Y.Z` matching [CMakeLists.txt](../CMakeLists.txt) triggers
-publication after tests pass. For example, `v0.1.2` produces these assets.
+publication after tests pass. For example, `v0.1.3` produces these assets.
 
-- GitHub Release with `SHA256SUMS`, `celta-0.1.2-macos-arm64.tar.xz`, and
-  `celta-0.1.2-{linux,alpine}-{x86_64,aarch64}.tar.xz`.
-- GHCR images `ghcr.io/adriangs1996/celta:0.1.2` (glibc) and
-  `ghcr.io/adriangs1996/celta:0.1.2-alpine` (musl), each for amd64 and arm64.
+- GitHub Release with `SHA256SUMS`, `celta-0.1.3-macos-arm64.tar.xz`, and
+  `celta-0.1.3-{linux,alpine}-{x86_64,aarch64}.tar.xz`.
+- GHCR images `ghcr.io/adriangs1996/celta:0.1.3` (glibc) and
+  `ghcr.io/adriangs1996/celta:0.1.3-alpine` (musl), each for amd64 and arm64.
 
 For the first release, set the [package visibility](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#pushing-container-images)
 to public under **Packages → celta → Package settings** so Telar can pull

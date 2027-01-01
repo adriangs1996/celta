@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(CELTA VERSION 0.1.2 LANGUAGES C)
+project(CELTA VERSION 0.1.3 LANGUAGES C)
 
 include(GNUInstallDirs)
 if(PROJECT_IS_TOP_LEVEL)
